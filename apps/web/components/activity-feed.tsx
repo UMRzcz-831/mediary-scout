@@ -2,7 +2,17 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { CheckCircle2, ChevronDown, ChevronRight, Clock3, Loader2, RotateCcw, TriangleAlert, X } from "lucide-react";
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock3,
+  ExternalLink,
+  Loader2,
+  RotateCcw,
+  TriangleAlert,
+  X,
+} from "lucide-react";
 import { showHref } from "@media-track/workflow/scope";
 import type {
   ActivityActiveRun,
@@ -19,6 +29,7 @@ import { isDemoModeClient } from "../lib/demo-mode";
 import { demoCompletedItems, demoInProgressActivityItems } from "../lib/demo-session";
 import { useDemoAcquisitions, useDemoInProgress } from "../lib/use-demo-session";
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
+import { ActivityRunDetailPanel } from "./activity-run-detail";
 
 const POLL_MS = 2600;
 
@@ -28,6 +39,16 @@ export function ActivityFeed({ storageId }: { storageId?: string | undefined }) 
   // the user opened the page after — createdAt ≈ run-start, not finish).
   const seenActive = useRef<Set<string>>(new Set());
   const [view, setView] = useState<ActivityView>({ active: [], recentCompleted: [] });
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+
+  const toggleExpanded = (id: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   useEffect(() => {
     let alive = true;
@@ -59,6 +80,10 @@ export function ActivityFeed({ storageId }: { storageId?: string | undefined }) 
     .sort((a, b) => (a.queuePosition ?? 0) - (b.queuePosition ?? 0));
   // Only show completions for runs THIS session watched go active → done.
   const completed = view.recentCompleted.filter((item) => seenActive.current.has(item.workflowRunId));
+  // Plan A: Recent persisted history (runs finished before this page session, up to 15)
+  const historyCompleted = view.recentCompleted
+    .filter((item) => !seenActive.current.has(item.workflowRunId))
+    .slice(0, 15);
   // Demo: acquisitions are client-only (no DB run) → surface this session's
   // acquired titles as completed items, and in-progress playbacks as live 获取中
   // rows, so the activity page reflects them like production.
@@ -77,10 +102,21 @@ export function ActivityFeed({ storageId }: { storageId?: string | undefined }) 
         ) : (
           <>
             {demoActive.map((item) => (
-              <DemoRunningRow item={item} key={item.id} />
+              <DemoRunningRow
+                item={item}
+                expanded={expandedIds.has(item.id)}
+                onToggle={() => toggleExpanded(item.id)}
+                key={item.id}
+              />
             ))}
             {running.map((run) => (
-              <RunningRow run={run} storageId={storageId} key={run.runId} />
+              <RunningRow
+                run={run}
+                storageId={storageId}
+                expanded={expandedIds.has(run.runId)}
+                onToggle={() => toggleExpanded(run.runId)}
+                key={run.runId}
+              />
             ))}
           </>
         )}
@@ -90,17 +126,48 @@ export function ActivityFeed({ storageId }: { storageId?: string | undefined }) 
         {queued.length === 0 ? (
           <p className="act-empty">没有排队的任务。</p>
         ) : (
-          queued.map((run) => <QueuedRow run={run} key={run.runId} />)
+          queued.map((run) => (
+            <QueuedRow
+              run={run}
+              storageId={storageId}
+              expanded={expandedIds.has(run.runId)}
+              onToggle={() => toggleExpanded(run.runId)}
+              key={run.runId}
+            />
+          ))
         )}
       </CollapsibleSection>
 
       <CollapsibleSection title="已完成" count={allCompleted.length} note="仅本次浏览" defaultOpen>
         {allCompleted.length === 0 ? (
-          <p className="act-empty">本次浏览还没有完成的任务，历史可在通知查看。</p>
+          <p className="act-empty">本次浏览还没有完成的任务，近期历史可在下方「最近记录」或通知查看。</p>
         ) : (
-          allCompleted.map((item) => <CompletedRow item={item} key={item.workflowRunId} />)
+          allCompleted.map((item) => (
+            <CompletedRow
+              item={item}
+              storageId={storageId}
+              expanded={expandedIds.has(item.workflowRunId)}
+              onToggle={() => toggleExpanded(item.workflowRunId)}
+              isDemoSynthetic={item.workflowRunId.startsWith("demo-")}
+              key={item.workflowRunId}
+            />
+          ))
         )}
       </CollapsibleSection>
+
+      {historyCompleted.length > 0 ? (
+        <CollapsibleSection title="最近记录" count={historyCompleted.length} note="近期历史" defaultOpen={false}>
+          {historyCompleted.map((item) => (
+            <CompletedRow
+              item={item}
+              storageId={storageId}
+              expanded={expandedIds.has(item.workflowRunId)}
+              onToggle={() => toggleExpanded(item.workflowRunId)}
+              key={item.workflowRunId}
+            />
+          ))}
+        </CollapsibleSection>
+      ) : null}
     </div>
   );
 }
@@ -120,30 +187,65 @@ function seasonLabel(run: ActivityActiveRun): string {
   return activeRunLabel({ ...run, seasonNumbers: run.seasonNumbers ?? [] });
 }
 
-function RunningRow({ run, storageId }: { run: ActivityActiveRun; storageId?: string | undefined }) {
+function RunningRow({
+  run,
+  storageId,
+  expanded,
+  onToggle,
+}: {
+  run: ActivityActiveRun;
+  storageId?: string | undefined;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
   const percent = Math.max(3, Math.min(100, run.progress?.percent ?? 3));
   const headline =
     run.progress?.needed && run.progress.needed > 0
       ? `已确认 ${run.progress.obtained ?? 0} / ${run.progress.needed} 集`
       : null;
   return (
-    <Link className="act-row act-row-active" href={showHref(run.tmdbId, "library", storageId, run.type)}>
-      {poster(run.posterPath, run.title, "info")}
-      <div className="act-row-body">
-        <div className="act-row-head">
-          <strong>{run.title}</strong>
-          {seasonLabel(run) ? <span className="act-sub">{seasonLabel(run)}</span> : null}
-          {headline ? <span className="act-frac">{headline}</span> : null}
-        </div>
-        <div className="act-bar">
-          <div className="act-bar-fill" style={{ width: `${percent}%` }} />
-        </div>
-        <div className="act-ticker-row">
-          <Loader2 size={14} className="act-spin" aria-hidden />
-          <Ticker text={run.progress?.activity ?? "正在准备…"} />
+    <div className={`act-card act-row-active${expanded ? " is-expanded" : ""}`}>
+      <div className="act-card-head">
+        <button
+          type="button"
+          className="act-card-trigger"
+          aria-expanded={expanded}
+          onClick={onToggle}
+        >
+          {poster(run.posterPath, run.title, "info")}
+          <div className="act-row-body">
+            <div className="act-row-head">
+              <strong>{run.title}</strong>
+              {seasonLabel(run) ? <span className="act-sub">{seasonLabel(run)}</span> : null}
+              {headline ? <span className="act-frac">{headline}</span> : null}
+            </div>
+            <div className="act-bar">
+              <div className="act-bar-fill" style={{ width: `${percent}%` }} />
+            </div>
+            <div className="act-ticker-row">
+              <Loader2 size={14} className="act-spin" aria-hidden />
+              <Ticker text={run.progress?.activity ?? "正在准备…"} />
+            </div>
+          </div>
+          <span className="act-expand-icon" aria-hidden>
+            {expanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+          </span>
+        </button>
+        <div className="act-card-actions">
+          <Link
+            className="act-icon-link"
+            href={showHref(run.tmdbId, "library", storageId, run.type)}
+            aria-label={`前往 ${run.title} 详情`}
+            title="前往影片详情"
+          >
+            <ExternalLink size={14} aria-hidden />
+          </Link>
         </div>
       </div>
-    </Link>
+      {expanded ? (
+        <ActivityRunDetailPanel runId={run.runId} storageId={storageId} isRunning />
+      ) : null}
+    </div>
   );
 }
 
@@ -187,41 +289,97 @@ function Ticker({ text }: { text: string }) {
 
 type DemoActivityItem = ReturnType<typeof demoInProgressActivityItems>[number];
 
-/** Demo-only 获取中 row: clock-driven progress, no DB run (not a link). Mirrors
- *  RunningRow's poster + progress bar + step layout. */
-function DemoRunningRow({ item }: { item: DemoActivityItem }) {
+/** Demo-only 获取中 row: clock-driven progress, no DB run. Supports click-to-expand
+ *  a lightweight preview so demo sessions match production interaction. */
+function DemoRunningRow({
+  item,
+  expanded,
+  onToggle,
+}: {
+  item: DemoActivityItem;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
   const percent = Math.max(3, Math.min(100, item.progress));
   return (
-    <div className="act-row act-row-active">
-      {poster(item.posterPath, item.title, "info")}
-      <div className="act-row-body">
-        <div className="act-row-head">
-          <strong>{item.title}</strong>
-        </div>
-        <div className="act-bar">
-          <div className="act-bar-fill" style={{ width: `${percent}%` }} />
-        </div>
-        <div className="act-ticker-row">
-          <Loader2 size={14} className="act-spin" aria-hidden />
-          <Ticker text={item.step} />
-        </div>
+    <div className={`act-card act-row-active${expanded ? " is-expanded" : ""}`}>
+      <div className="act-card-head">
+        <button
+          type="button"
+          className="act-card-trigger"
+          aria-expanded={expanded}
+          onClick={onToggle}
+        >
+          {poster(item.posterPath, item.title, "info")}
+          <div className="act-row-body">
+            <div className="act-row-head">
+              <strong>{item.title}</strong>
+            </div>
+            <div className="act-bar">
+              <div className="act-bar-fill" style={{ width: `${percent}%` }} />
+            </div>
+            <div className="act-ticker-row">
+              <Loader2 size={14} className="act-spin" aria-hidden />
+              <Ticker text={item.step} />
+            </div>
+          </div>
+          <span className="act-expand-icon" aria-hidden>
+            {expanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+          </span>
+        </button>
       </div>
+      {expanded ? (
+        <div className="act-detail">
+          <div className="act-detail-meta">
+            <span className="act-pill">演示任务</span>
+            <span className="act-meta-item">当前进度 {Math.round(percent)}%</span>
+          </div>
+          <div className="act-detail-empty">{item.step}</div>
+        </div>
+      ) : null}
     </div>
   );
 }
 
-function QueuedRow({ run }: { run: ActivityActiveRun }) {
+function QueuedRow({
+  run,
+  storageId,
+  expanded,
+  onToggle,
+}: {
+  run: ActivityActiveRun;
+  storageId?: string | undefined;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
   return (
-    <div className="act-row act-row-queued">
-      {poster(run.posterPath, run.title, "muted")}
-      <div className="act-row-body act-row-inline">
-        <strong>{run.title}</strong>
-        {seasonLabel(run) ? <span className="act-sub">{seasonLabel(run)}</span> : null}
-        <span className="act-pill">
-          <Clock3 size={12} aria-hidden />第 {run.queuePosition} 位{run.missingCount > 0 ? ` · 缺 ${run.missingCount} 集` : ""}
-        </span>
-        <CancelButton runId={run.runId} title={run.title} kind={run.kind} />
+    <div className={`act-card act-row-queued${expanded ? " is-expanded" : ""}`}>
+      <div className="act-card-head">
+        <button
+          type="button"
+          className="act-card-trigger"
+          aria-expanded={expanded}
+          onClick={onToggle}
+        >
+          {poster(run.posterPath, run.title, "muted")}
+          <div className="act-row-body act-row-inline">
+            <strong>{run.title}</strong>
+            {seasonLabel(run) ? <span className="act-sub">{seasonLabel(run)}</span> : null}
+            <span className="act-pill">
+              <Clock3 size={12} aria-hidden />第 {run.queuePosition} 位{run.missingCount > 0 ? ` · 缺 ${run.missingCount} 集` : ""}
+            </span>
+          </div>
+          <span className="act-expand-icon" aria-hidden>
+            {expanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+          </span>
+        </button>
+        <div className="act-card-actions">
+          <CancelButton runId={run.runId} title={run.title} kind={run.kind} />
+        </div>
       </div>
+      {expanded ? (
+        <ActivityRunDetailPanel runId={run.runId} storageId={storageId} isRunning={false} />
+      ) : null}
     </div>
   );
 }
@@ -243,23 +401,64 @@ function completedPillLabel(status: ActivityCompletedItem["status"]): string {
   }
 }
 
-function CompletedRow({ item }: { item: ActivityCompletedItem }) {
+function CompletedRow({
+  item,
+  storageId,
+  expanded,
+  onToggle,
+  isDemoSynthetic,
+}: {
+  item: ActivityCompletedItem;
+  storageId?: string | undefined;
+  expanded: boolean;
+  onToggle: () => void;
+  isDemoSynthetic?: boolean;
+}) {
   const ok =
     item.status === "complete" || item.status === "acquired" || item.status === "airing" || item.status === "replaced";
   const failed = item.status === "failed";
   return (
-    <div className="act-row act-row-done">
-      {poster(item.posterPath, item.title, ok ? "success" : "warn")}
-      <div className="act-row-body act-row-inline">
-        <strong>{item.title}</strong>
-        {item.seasonLabel ? <span className="act-sub">{item.seasonLabel}</span> : null}
-        <span className={`act-pill ${ok ? "tone-success" : "tone-warn"}`}>
-          {ok ? <CheckCircle2 size={12} aria-hidden /> : <TriangleAlert size={12} aria-hidden />}
-          {completedPillLabel(item.status)}
-        </span>
-        {item.sizeText ? <span className="act-sub">{item.sizeText}</span> : null}
-        {failed ? <RetryButton runId={item.workflowRunId} title={item.title} /> : null}
+    <div className={`act-card act-row-done${expanded ? " is-expanded" : ""}`}>
+      <div className="act-card-head">
+        <button
+          type="button"
+          className="act-card-trigger"
+          aria-expanded={expanded}
+          onClick={onToggle}
+        >
+          {poster(item.posterPath, item.title, ok ? "success" : "warn")}
+          <div className="act-row-body act-row-inline">
+            <strong>{item.title}</strong>
+            {item.seasonLabel ? <span className="act-sub">{item.seasonLabel}</span> : null}
+            <span className={`act-pill ${ok ? "tone-success" : "tone-warn"}`}>
+              {ok ? <CheckCircle2 size={12} aria-hidden /> : <TriangleAlert size={12} aria-hidden />}
+              {completedPillLabel(item.status)}
+            </span>
+            {item.sizeText ? <span className="act-sub">{item.sizeText}</span> : null}
+          </div>
+          <span className="act-expand-icon" aria-hidden>
+            {expanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+          </span>
+        </button>
+        {failed && !isDemoSynthetic ? (
+          <div className="act-card-actions">
+            <RetryButton runId={item.workflowRunId} title={item.title} />
+          </div>
+        ) : null}
       </div>
+      {expanded ? (
+        isDemoSynthetic ? (
+          <div className="act-detail">
+            <div className="act-detail-meta">
+              <span className="act-pill">演示完成记录</span>
+              {item.sizeText ? <span className="act-meta-item">{item.sizeText}</span> : null}
+            </div>
+            <div className="act-detail-empty">该记录来自本地演示会话，无后台任务轨迹。</div>
+          </div>
+        ) : (
+          <ActivityRunDetailPanel runId={item.workflowRunId} storageId={storageId} isRunning={false} />
+        )
+      ) : null}
     </div>
   );
 }

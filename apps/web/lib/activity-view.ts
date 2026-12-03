@@ -44,6 +44,8 @@ export interface ActivityActiveRun {
   /** Aired-but-not-obtained episodes still needed. 0 for a replace_request run:
    *  its snapshot holds only the lock season's episodes, not what it looks for. */
   missingCount: number;
+  /** ISO timestamp when this run was created/queued. */
+  startedAt?: string;
   /** Live agent progress (running only). */
   progress: WorkflowRunProgress | null;
 }
@@ -52,6 +54,8 @@ export interface ActivityActiveRun {
  *  against the runIds it observed active (see ActivityView.recentCompleted). */
 export interface ActivityCompletedItem {
   workflowRunId: string;
+  tmdbId?: number | null;
+  mediaType?: MediaType | null;
   title: string;
   seasonLabel: string | null;
   status: NotificationReportStatus;
@@ -99,7 +103,11 @@ export async function getActivityView(input: {
   const trackedStates = await input.repository.listTrackedSeasonStates(scope);
   const posterByTmdb = new Map<number, string>();
   const posterByName = new Map<string, string>();
+  const metaByTmdb = new Map<number, MediaType>();
+  const metaByName = new Map<string, { tmdbId: number; type: MediaType }>();
   for (const state of trackedStates) {
+    metaByTmdb.set(state.title.tmdbId, state.title.type);
+    metaByName.set(state.title.title, { tmdbId: state.title.tmdbId, type: state.title.type });
     if (state.title.posterPath) {
       posterByTmdb.set(state.title.tmdbId, state.title.posterPath);
       posterByName.set(state.title.title, state.title.posterPath);
@@ -134,6 +142,7 @@ export async function getActivityView(input: {
       status,
       queuePosition: status === "queued" && queueIndex >= 0 ? queueIndex + 1 : null,
       missingCount,
+      startedAt: snapshot.workflowRun.startedAt,
       progress: snapshot.workflowRun.progress ?? null,
     };
   });
@@ -158,8 +167,14 @@ export async function getActivityView(input: {
         (report.tmdbId != null ? posterByTmdb.get(report.tmdbId) : undefined) ??
         posterByName.get(report.titleName) ??
         null;
+      const byName = metaByName.get(report.titleName);
+      const tmdbId = report.tmdbId ?? byName?.tmdbId ?? null;
+      const mediaType =
+        (tmdbId !== null ? metaByTmdb.get(tmdbId) : undefined) ?? byName?.type ?? null;
       return {
         workflowRunId: notification.workflowRunId,
+        tmdbId,
+        mediaType,
         title: report.titleName,
         seasonLabel: report.seasonLabel,
         status: report.status,

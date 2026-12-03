@@ -116,6 +116,8 @@ export function recordDemoAcquisition(
 export function demoCompletedItems(entries: DemoAcquisitionEntry[]): ActivityCompletedItem[] {
   return entries.map((e) => ({
     workflowRunId: `demo-${e.tmdbId}`,
+    tmdbId: e.tmdbId,
+    mediaType: e.type,
     title: e.title,
     seasonLabel: null,
     status: "complete",

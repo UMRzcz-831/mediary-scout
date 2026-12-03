@@ -190,6 +190,8 @@ describe("getActivityView", () => {
 
     const done = view.recentCompleted.find((c) => c.title === "Done")!;
     expect(done.workflowRunId).toBe("r_done");
+    expect(done.tmdbId).toBe(2);
+    expect(done.mediaType).toBe("tv");
     expect(done.sizeText).toBe("每集 约 410 MB");
   });
 
