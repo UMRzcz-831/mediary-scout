@@ -1,0 +1,27 @@
+services:
+  updater:
+    profiles: [manual-update]
+  web:
+    environment:
+      MEDIA_TRACK_DATA_DIR: /app/data
+    volumes:
+      - mediary-data:/app/data
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Asia/Shanghai
+    volumes:
+      - prowlarr-config:/config
+    ports:
+      - "127.0.0.1:9696:9696"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+volumes:
+  mediary-data:
+  prowlarr-config:

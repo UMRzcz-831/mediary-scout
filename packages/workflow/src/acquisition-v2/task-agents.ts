@@ -218,21 +218,26 @@ function languageLine(options: TaskAgentPromptOptions): string {
       ? ` 尤其是 ${brand.label} 本就是中文世界的网盘,资源主要来自中文圈 —— 资源名是中文的更应默认带有中文字幕。`
       : "";
 
+    const externalSubNote =
+      options.subtitle && (options.subtitleCandidateCount ?? 0) > 0
+        ? `\n- EXTERNAL SUBTITLES AVAILABLE (assrt.net — ${options.subtitleCandidateCount} pre-warmed packages): subtitle-capable drives (115 / 光鸭 / 123; NOT 夸克/天翼) CAN pair an English-named release with matching external 中文 subtitles from \`assrt.net\`. When \`<selection_preference>\` or drive priority prefers one of those drives (e.g. 光鸭/磁力 over 夸克), an English-named release on that preferred drive PAIRED with covering \`assrt.net\` 中文 subtitles ALSO satisfies the 中文 subtitle requirement (do NOT discard it as unreadable 生肉 just because the video title is English). Call \`viewSubtitleSnapshot()\` BEFORE deciding the video candidate to verify \`assrt.net\` covers the needed episodes; if you pick that English release, you MUST \`transferSubtitle\`, \`renameSubtitle\`, and \`moveToSeason\`/\`flattenMovie\` the matching 中文 subtitles alongside the video(s).`
+        : "";
+
     const head = `\nLANGUAGE PREFERENCE: the user reads 中文 subtitles — ${
       options.subtitleFallback ? "strongly preferred; search hard for it first" : "a HARD requirement, not a nice-to-have"
     }. Judge Chinese subs from the RELEASE, NOT from "the title contains Chinese characters": PanSou often prepends the show's 中文片名 to an English scene filename (中文片名-Name.Year.1080p.WEB-DL.Codec-GROUP) — mentally STRIP that prefix and judge what remains.
-- English scene release (Name.Year.Resolution.Source.Codec-GROUP — dotted ASCII + a scene group like EaZy/RARBG/Guyute/NTb/FLUX/CMCT) → assume NO 中文 subs: foreign-only, the user CANNOT read it.
+- English scene release (Name.Year.Resolution.Source.Codec-GROUP — dotted ASCII + a scene group like EaZy/RARBG/Guyute/NTb/FLUX/CMCT) → assume NO 中文 subs unless paired with external \`assrt.net\` 中文 subtitles on a subtitle-capable drive (see below).
 - Chinese-community release (a real 中文 release name; or 国语/中字/中英/简繁/双语/CHS-ENG/CHS/中英双字/国粤双语 markers; or a Chinese release group; bracketed/spaced formatting) → ships 中文 subs. Do NOT require the literal "中字" token — a genuine Chinese-community release carries them. 资源名是中文的,默认就应该带有中文字幕(别因为标题不写「中字」字样就当成生肉)。${brandStrengthen}
-- NEVER infer 中文 subs from "it has a subtitle file" or "it's an .mkv": an mkv embeds subtitles that are usually NOT 中文; only the release naming tells you.`;
+- NEVER infer 中文 subs from "it has a subtitle file" or "it's an .mkv": an mkv embeds subtitles that are usually NOT 中文; only the release naming (or an \`assrt.net\` subtitle package you actually transfer) tells you.${externalSubNote}`;
     // Movie: SOFT last-resort fallback. TV/anime: HARD floor (no 生肉 dumping — a raw
     // Japanese episode with no subs is unwatchable and would falsely mark an episode
     // obtained, blocking the patrol from re-acquiring it; that was the 2026-06-22 fix).
     if (options.subtitleFallback) {
       return `${head}
-Among reachable candidates a 中文-subbed one MUST win — spend your first 8 searches genuinely seeking 中字. LAST-RESORT FALLBACK (movie): when the search budget is exhausted and NO 中文-subbed candidate is reachable, but you HAVE identified a raw-name match of the CORRECT film, LAND IT rather than reportNoCoverage — 有正片(没中字)胜过没资源, and the release may in fact carry embedded 中文 subs the title does not advertise (CHS-ENG / 内封中英双字). Then markObtained with subtitleFallback:true so the system flags 「可能无中文字幕」. Guards: only AFTER a genuine 中字 search effort (never a lazy first choice), NEVER the WRONG film; reportNoCoverage only if NO candidate of the correct film exists at all.`;
+Among reachable candidates a 中文-subbed one (embedded/hardcoded, or paired with \`assrt.net\` 中文 subs on a subtitle-capable drive) MUST win — spend your first 8 searches genuinely seeking 中字. LAST-RESORT FALLBACK (movie): when the search budget is exhausted and NO 中文-subbed candidate is reachable, but you HAVE identified a raw-name match of the CORRECT film, LAND IT rather than reportNoCoverage — 有正片(没中字)胜过没资源, and the release may in fact carry embedded 中文 subs the title does not advertise (CHS-ENG / 内封中英双字). Then markObtained with subtitleFallback:true so the system flags 「可能无中文字幕」. Guards: only AFTER a genuine 中字 search effort (never a lazy first choice), NEVER the WRONG film; reportNoCoverage only if NO candidate of the correct film exists at all.`;
     }
     return `${head}
-Among reachable candidates a 中文-subbed one MUST win. If NO 中文-subbed candidate is reachable on THIS drive, the 中文 floor is NOT met — a 生肉/raw or foreign-only rip the user cannot read is NOT acceptable coverage: do NOT settle for it. reportNoCoverage honestly (e.g. 该盘无中文字幕源,可能仅存在于其它来源/网盘) rather than landing an unreadable release. (A 中文 source may simply not exist on this drive — that is an honest no-coverage, not a reason to dump 生肉.)`;
+Among reachable candidates a 中文-subbed one (embedded/hardcoded, or paired with \`assrt.net\` 中文 subs on a subtitle-capable drive) MUST win. If NO 中文-subbed candidate is reachable (neither built-in nor covered by \`assrt.net\` on a subtitle-capable drive), the 中文 floor is NOT met — a 生肉/raw or foreign-only rip the user cannot read is NOT acceptable coverage: do NOT settle for it. reportNoCoverage honestly (e.g. 该盘无中文字幕源,可能仅存在于其它来源/网盘) rather than landing an unreadable release. (A 中文 source may simply not exist on this drive — that is an honest no-coverage, not a reason to dump 生肉.)`;
   }
   return `\nLANGUAGE PREFERENCE: the user reads ${lang} subtitles. Prefer candidates whose RELEASE is named/built in that language (a release named in a language is far likelier to ship it); treat a foreign-language rip the user cannot read as weak coverage.`;
 }
@@ -325,7 +330,10 @@ function subtitleSnapshotPointer(options: TaskAgentPromptOptions): string {
   if (!options.subtitle || !options.subtitleCandidateCount) {
     return "";
   }
-  return `\n📋 SUBTITLE SNAPSHOT (字幕活期文档): The system has already pre-searched assrt.net for this title and found ${options.subtitleCandidateCount} subtitle packages. After the video lands, call viewSubtitleSnapshot() (free, read-only) and follow the "subtitle" skill section — pick ONE package, transferSubtitle it, renameSubtitle to match the video. Subtitles are a SOFT goal: never let them block or delay the video.\n`;
+  if (options.drives && options.drives.length > 1) {
+    return `\n📋 SUBTITLE SNAPSHOT (字幕活期文档): The system has already pre-searched assrt.net for this title and found ${options.subtitleCandidateCount} subtitle packages.\n⛔ MULTI-DRIVE + EXTERNAL SUBTITLES: BEFORE calling transferCandidate, call BOTH viewResourceSnapshot() AND viewSubtitleSnapshot()! Read <selection_preference> and the drive priority list: if a higher-priority subtitle-capable drive (e.g. 光鸭/115/123 via share or 磁力) has a covering English release AND viewSubtitleSnapshot() has 中文 subtitles covering the needed episodes, you MUST choose that higher-priority drive's video and pair its assrt.net 中文 subtitles (transferSubtitle + renameSubtitle + moveToSeason/flattenMovie) — do NOT skip straight to a lower-priority drive like 夸克 just because 夸克 has built-in 中文 subtitles!\n`;
+  }
+  return `\n📋 SUBTITLE SNAPSHOT (字幕活期文档): The system has already pre-searched assrt.net for this title and found ${options.subtitleCandidateCount} subtitle packages. You may call viewSubtitleSnapshot() BEFORE choosing the video candidate (to verify whether assrt.net covers the needed episodes so an English release on a preferred subtitle-capable drive like 光鸭/115/123 satisfies 中文 subtitles), and after the chosen video lands call transferSubtitle + renameSubtitle + moveToSeason/flattenMovie to pair the 中文 subtitles beside the video. Subtitles are a SOFT goal only when no external subtitles exist: never let an assrt failure block video coverage.\n`;
 }
 
 export function buildTvAnimeSystemPrompt(options: TaskAgentPromptOptions): string {
@@ -467,11 +475,19 @@ export async function runTvAnimeTaskAgent(request: RunTvAnimeRequest): Promise<A
     target.missingEpisodes.length === 0 && promptOptions.userRequests
       ? "(none — this run is for the USER REQUESTS in your instructions)"
       : target.missingEpisodes.join(", ");
+  const multiDriveSubtitleLine =
+    !promptOptions.stagingRecovery &&
+    promptOptions.subtitle &&
+    (promptOptions.subtitleCandidateCount ?? 0) > 0 &&
+    promptOptions.drives &&
+    promptOptions.drives.length > 1
+      ? "\nMulti-drive + assrt.net: call viewSubtitleSnapshot() before choosing a video candidate, and honor <selection_preference> drive priority (preferred subtitle-capable drive's English release + assrt.net 中文 subtitles beats a lower-priority drive)."
+      : "";
   const prompt = promptOptions.stagingRecovery
     ? `${STAGING_RECOVERY_PROMPT}\n\nTitle: "${target.title}", ${seasonsLabel}.`
     : `Acquire the missing episodes for "${target.title}"${target.aliases.length ? ` (aliases: ${target.aliases.join(", ")})` : ""}, ${seasonsLabel}.
 Missing episodes (the coverage need — may span multiple seasons): ${missingLine}.
-If one pack covers multiple seasons, distribute its files in ONE plan with a move per season (moveToSeason({moves:[{season,fileIds}]})) and take only still-missing episodes — never recopy a season already present. Cover every missing episode with the fewest reliable transfers, keep each season directory clean, mark what truly landed, then finish.${
+If one pack covers multiple seasons, distribute its files in ONE plan with a move per season (moveToSeason({moves:[{season,fileIds}]})) and take only still-missing episodes — never recopy a season already present. Cover every missing episode with the fewest reliable transfers, keep each season directory clean, mark what truly landed, then finish.${multiDriveSubtitleLine}${
         promptOptions.userRequests
           ? "\nUser requests: before you finish, call reportReplacement for every requested episode, then finish (finish is refused until they are all reported — and, for a message without episode tags, until you have identified its episodes with rejectCurrentSource)."
           : ""

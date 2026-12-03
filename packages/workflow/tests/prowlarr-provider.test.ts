@@ -88,6 +88,49 @@ describe("ProwlarrResourceProvider", () => {
     expect(snap.candidates).toHaveLength(0);
     expect(snap.provider).toBe("prowlarr");
   });
+
+  it("filters obvious non-media software/crack garbage while preserving real movies and shows", async () => {
+    const hash = (n: number) => n.toString(16).padStart(40, "a");
+    const releases = [
+      // Obvious software/crack garbage (should be dropped)
+      "MICROSOFT Office PRO Plus 2021 v2108 Build 14326.20454 + Activator",
+      "Microsoft.Office.2019.Pro.Plus.x64",
+      "Adobe Photoshop 2024 v25.0 x64 Multilingual + Crack",
+      "Adobe.Premiere.Pro.2024.Keygen",
+      "Windows 11 Pro 23H2 x64 Pre-Activated",
+      "FitGirl Repack Cyberpunk 2077 PC",
+      "IDM 6.42 Build 10 Crack Only",
+      "Some.App.v3.1.Crack.x64",
+      // Real shows and movies (must be kept)
+      "The Office S01E01 1080p WEB-DL x264",
+      "The Office (2005) Complete",
+      "Office Space 1999 1080p BluRay",
+      "Crack",
+      "Crack (2021)",
+      "Crack: Cocaine, Corruption & Conspiracy 2021 1080p NF WEB-DL",
+      "Crack in the World (1965)",
+      "Tulsa King S04E01 2160p WEB-DL HEVC",
+      "Windows 10 2024 1080p BluRay",
+    ].map((title, idx) => ({
+      title,
+      protocol: "torrent",
+      infoHash: hash(idx + 1),
+      indexer: "TPB",
+    }));
+
+    const snap = await provider(releases).search({ keyword: "Tulsa King" });
+    expect(snap.candidates.map((c) => c.title)).toEqual([
+      "The Office S01E01 1080p WEB-DL x264",
+      "The Office (2005) Complete",
+      "Office Space 1999 1080p BluRay",
+      "Crack",
+      "Crack (2021)",
+      "Crack: Cocaine, Corruption & Conspiracy 2021 1080p NF WEB-DL",
+      "Crack in the World (1965)",
+      "Tulsa King S04E01 2160p WEB-DL HEVC",
+      "Windows 10 2024 1080p BluRay",
+    ]);
+  });
 });
 
 describe("ProwlarrResourceProvider default transport timeout", () => {

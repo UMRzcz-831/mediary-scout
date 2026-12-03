@@ -23,7 +23,7 @@ import {
   type AgentMemoryStore,
   type AgentMemoryWrite,
 } from "../agent-memory.js";
-import { indexSubtitleFiles, selectSubtitleChunk } from "./subtitle-renewal.js";
+import { indexSubtitleFiles, selectPreferredSubtitleVariants, selectSubtitleChunk } from "./subtitle-renewal.js";
 import { candidateDriveLabel } from "./resource-link.js";
 
 /** Quality / subtitle / source tokens that PanSou share titles almost never carry,
@@ -124,6 +124,13 @@ const RAW_SNAPSHOT_ROW_LIMIT = 120;
 const MULTI_BRAND_PER_DRIVE_LIMIT = 60;
 const MULTI_BRAND_TOTAL_ROW_LIMIT = 180;
 
+function formatCandidateSize(bytes: number | undefined): string {
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  if (bytes >= 1024 ** 2) return `${Math.round(bytes / 1024 ** 2)} MB`;
+  return "";
+}
+
 function candidateBrandKey(c: ResourceSnapshotV2["candidates"][number]): string {
   if (c.drive) return c.drive;
   if (c.driveLabel) return c.driveLabel;
@@ -133,10 +140,17 @@ function candidateBrandKey(c: ResourceSnapshotV2["candidates"][number]): string 
 /** Select the candidate indices that `viewResourceSnapshot` will display.
  *  - Single-brand (or untagged) snapshots keep the exact top-120 slice (`0..119`).
  *  - Multi-brand snapshots sample round-robin across distinct brands (up to 60 per
- *    brand, 180 total), then sort the chosen indices in original order so one
- *    dominant brand (e.g. 600 Quark links) cannot starve other connected drives. */
+ *    brand, 180 total) in preferred channel order, keeping the interleaved order so
+ *    higher-priority channels appear from line 1 instead of being buried after
+ *    60 rows of a lower-priority brand.
+ *  - When `titleMatcher` is provided on a multi-brand snapshot, each brand bucket's
+ *    indices are partitioned into `[matching, nonMatching]` (preserving relative
+ *    order within each group) before slicing to 60 rows per brand, so relevant
+ *    results are not crowded out by unrelated noise at the top of a bucket. */
 export function selectRawSnapshotVisibleIndices(
   candidates: readonly ResourceSnapshotV2["candidates"][number][],
+  preferredChannelOrder?: readonly string[],
+  titleMatcher?: (title: string) => boolean,
 ): number[] {
   const buckets = new Map<string, number[]>();
   for (let i = 0; i < candidates.length; i += 1) {
@@ -151,9 +165,29 @@ export function selectRawSnapshotVisibleIndices(
     return Array.from({ length: count }, (_, i) => i);
   }
 
-  const bucketLists = [...buckets.values()].map((indices) =>
-    indices.slice(0, MULTI_BRAND_PER_DRIVE_LIMIT),
-  );
+  let orderedEntries = [...buckets.entries()];
+  if (preferredChannelOrder && preferredChannelOrder.length > 0) {
+    const rank = new Map(preferredChannelOrder.map((ch, idx) => [ch, idx]));
+    orderedEntries = orderedEntries.sort(([a], [b]) => {
+      const ra = rank.get(a) ?? Number.MAX_SAFE_INTEGER;
+      const rb = rank.get(b) ?? Number.MAX_SAFE_INTEGER;
+      return ra - rb;
+    });
+  }
+
+  const bucketLists = orderedEntries.map(([, indices]) => {
+    let ordered = indices;
+    if (titleMatcher) {
+      const matching: number[] = [];
+      const nonMatching: number[] = [];
+      for (const idx of indices) {
+        if (titleMatcher(candidates[idx]!.title)) matching.push(idx);
+        else nonMatching.push(idx);
+      }
+      ordered = [...matching, ...nonMatching];
+    }
+    return ordered.slice(0, MULTI_BRAND_PER_DRIVE_LIMIT);
+  });
   const picked: number[] = [];
   let depth = 0;
   while (picked.length < MULTI_BRAND_TOTAL_ROW_LIMIT) {
@@ -168,7 +202,7 @@ export function selectRawSnapshotVisibleIndices(
     if (!addedInRound) break;
     depth += 1;
   }
-  return picked.sort((a, b) => a - b);
+  return picked;
 }
 
 /** Below this many rows a majority of ⚠ can still point at something (2 of 3 is a
@@ -363,6 +397,16 @@ export interface TaskSandboxOptions {
   /** Listings of the staging directory use this maxDepth. A recovery sets
    *  JANITOR_LIST_DEPTH. Absent: the storage default (ordinary runs). */
   stagingListDepth?: number;
+  /** Preferred candidate channel order in multi-drive mode (e.g. ["guangya","magnet","quark"]). */
+  preferredChannelOrder?: readonly string[];
+  /** Candidate channels whose target drives support external assrt subtitles (e.g. Set(["guangya","magnet"])).
+   *  When set alongside a non-empty subtitle snapshot, transferring a non-subtitle-capable channel
+   *  is refused until the agent calls viewSubtitleSnapshot(). */
+  subtitleCapableChannels?: ReadonlySet<string>;
+  /** Channels belonging to the highest-priority non-full drive in multi-drive mode. */
+  primaryDriveChannels?: ReadonlySet<string>;
+  /** Human-readable label of the highest-priority non-full drive (e.g. "光鸭云盘"). */
+  primaryDriveLabel?: string;
 }
 
 /** What the models see of a memory entry (no persistence identifiers). */
@@ -437,6 +481,7 @@ export class TaskSandbox {
   private readonly profile: SearchProfile | undefined;
   private readonly seenKeywords = new Set<string>();
   private readonly snapshotByKeyword = new Map<string, ResourceSnapshotV2>();
+  private subtitleTransferChain: Promise<void> = Promise.resolve();
   /** 每个（规范化）关键词被搜索的次数——prime 记 1，agent fresh 记 1，dedup 命中递增。 */
   private readonly searchCountByKeyword = new Map<string, number>();
   private readonly observedSnapshots = new Map<string, ResourceSnapshotV2>();
@@ -473,6 +518,12 @@ export class TaskSandbox {
   private readonly isRejected: TaskSandboxOptions["isRejected"];
   private readonly protectExistingFiles: boolean;
   private readonly stagingListDepth: number | undefined;
+  private readonly preferredChannelOrder: readonly string[] | undefined;
+  private readonly subtitleCapableChannels: ReadonlySet<string> | undefined;
+  private readonly primaryDriveChannels: ReadonlySet<string> | undefined;
+  private readonly primaryDriveLabel: string | undefined;
+  private subtitleSnapshotViewed = false;
+  private readonly attemptedPrimaryCandidateIds = new Set<string>();
   /** Set once captureProtectedFiles has listed the target dirs (see assertRejectedFirst). */
   private protectedCaptured = false;
   /** Replace runs: every file in a target dir when the run started (the user's
@@ -545,6 +596,10 @@ export class TaskSandbox {
     this.linkOf = options.linkOf;
     this.protectExistingFiles = options.protectExistingFiles === true;
     this.stagingListDepth = options.stagingListDepth;
+    this.preferredChannelOrder = options.preferredChannelOrder;
+    this.subtitleCapableChannels = options.subtitleCapableChannels;
+    this.primaryDriveChannels = options.primaryDriveChannels;
+    this.primaryDriveLabel = options.primaryDriveLabel;
   }
 
   /** A listing. The staging directory of a recovery is walked to the depth the
@@ -997,6 +1052,22 @@ export class TaskSandbox {
     return trees.flat();
   }
 
+  private titleMatchesAnyTerm(title: string): boolean {
+    if (this.titleTerms.length === 0) return true;
+    const lower = title.toLowerCase();
+    const normalizedTitle = lower.replace(/[\s._-]+/g, " ");
+    for (const term of this.titleTerms) {
+      const trimmed = term.trim().toLowerCase();
+      if (!trimmed) continue;
+      if (lower.includes(trimmed)) return true;
+      const normalizedTerm = trimmed.replace(/[\s._-]+/g, " ");
+      if (normalizedTerm.length >= 2 && normalizedTitle.includes(normalizedTerm)) return true;
+      const tokens = normalizedTerm.match(/[a-z0-9]{3,}|[\u4e00-\u9fff]{2,}/gi) ?? [];
+      if (tokens.length > 0 && tokens.every((t) => normalizedTitle.includes(t.toLowerCase()))) return true;
+    }
+    return false;
+  }
+
   /** Transfer ONE candidate into the task's staging handle, then force-reread
    *  staging and return the TRUE contents. The candidate must come from a
    *  snapshot observed in THIS task (no stale/raw ids) — the agent can never
@@ -1005,6 +1076,7 @@ export class TaskSandbox {
     snapshotId: string;
     candidateId: string;
     storageId?: string;
+    fallbackReason?: string;
   }): Promise<TransferToolResult> {
     if (!this.storage || !this.stagingDirectoryId) {
       throw new Error("SANDBOX: no storage/staging handle configured for transfers");
@@ -1041,6 +1113,60 @@ export class TaskSandbox {
         `SANDBOX_CANDIDATE_REJECTED: ${input.candidateId} is a copy of a resource the user rejected — pick a different one`,
       );
     }
+    if (
+      this.subtitleCapableChannels &&
+      this.subtitleCapableChannels.size > 0 &&
+      this.subtitleSnapshot &&
+      this.subtitleSnapshot.length > 0 &&
+      !this.subtitleSnapshotViewed &&
+      candidate.drive &&
+      !this.subtitleCapableChannels.has(candidate.drive)
+    ) {
+      throw new Error(
+        `SANDBOX_CHECK_SUBTITLES_FIRST: 本次为多盘获取且 assrt.net 已预搜到 ${this.subtitleSnapshot.length} 个外挂字幕包，你在转存「${candidate.driveLabel ?? candidate.drive}」前尚未调用 viewSubtitleSnapshot()。请先调用 viewSubtitleSnapshot() 查看外挂中文字幕覆盖情况，并对照 <selection_preference> 中的网盘优先级评估优先网盘（如支持外挂字幕的盘的磁力/英文源 + assrt 外挂中字），确认后再调用 transferCandidate。`,
+      );
+    }
+    if (
+      this.primaryDriveChannels &&
+      this.primaryDriveChannels.size > 0 &&
+      this.attemptedPrimaryCandidateIds.size < 2 &&
+      candidate.drive &&
+      !this.primaryDriveChannels.has(candidate.drive)
+    ) {
+      const matchingPrimary = snapshot.candidates.filter(
+        (c) => c.drive && this.primaryDriveChannels!.has(c.drive) && this.titleMatchesAnyTerm(c.title),
+      );
+      const untriedPrimary = matchingPrimary.filter(
+        (c) => !this.attemptedPrimaryCandidateIds.has(c.id),
+      );
+      if (untriedPrimary.length > 0) {
+        const reason = input.fallbackReason?.trim() ?? "";
+        const hasSubs = Boolean(this.subtitleSnapshot && this.subtitleSnapshot.length > 0);
+        const invalidConvenienceReason =
+          /(?:省事|方便|一步|杜比|\bDV\b|Atmos|画质更好|更优|少几次|更简单)/i.test(reason) ||
+          (hasSubs && /(?:自带|内封|直接有字幕)/i.test(reason));
+        if (!reason || invalidConvenienceReason) {
+          const topExamples = untriedPrimary
+            .slice(0, 6)
+            .map((c) => {
+              const sz = formatCandidateSize(c.sizeBytes);
+              return `[${c.id}] ${c.title}${sz ? ` (${sz})` : ""}`;
+            })
+            .join("；");
+          const subNote =
+            this.subtitleSnapshot && this.subtitleSnapshot.length > 0
+              ? `，且 assrt.net 已有 ${this.subtitleSnapshot.length} 个外挂字幕包可配中字`
+              : "";
+          const attemptProgress =
+            this.attemptedPrimaryCandidateIds.size > 0
+              ? `已尝试 ${this.attemptedPrimaryCandidateIds.size} 条，仍有 ${untriedPrimary.length} 条未尝试的匹配本作品优先盘候选`
+              : `当前快照 ${snapshot.id} 中已有 ${untriedPrimary.length} 条未尝试的匹配本作品的优先盘候选`;
+          throw new Error(
+            `SANDBOX_TRY_PRIMARY_DRIVE_FIRST: 第一优先网盘是「${this.primaryDriveLabel ?? "优先盘"}」（通道：${[...this.primaryDriveChannels].join("/")}），${attemptProgress}（如：${topExamples}）${subNote}。多盘优先级下严禁以「备选盘自带内封字幕/有杜比/更省事」跳过优先盘！请先调用 transferCandidate 尝试优先盘的覆盖候选（例如整季 4K/1080p 磁力包落入优先盘，再配合 assrt.net 外挂中字）；只有在优先盘候选确实不包含目标季/全为无关噪音、或实际尝试转存优先盘失败后，才允许传 fallbackReason 回退到「${candidate.driveLabel ?? candidate.drive}」。`,
+          );
+        }
+      }
+    }
     const held = this.reserveLink(input.candidateId);
     if (held) throw new Error(this.sameLinkError(input.candidateId, held));
     this.transferAttempted = true;
@@ -1054,6 +1180,9 @@ export class TaskSandbox {
     } catch (error) {
       this.releaseLink(input.candidateId);
       throw error;
+    }
+    if (candidate.drive && this.primaryDriveChannels?.has(candidate.drive)) {
+      this.attemptedPrimaryCandidateIds.add(input.candidateId);
     }
     if (attempt.status === "succeeded" || attempt.materializedFileIds.length > 0) {
       this.succeededCandidates.add(input.candidateId);
@@ -2286,7 +2415,11 @@ export class TaskSandbox {
     // or a drop-band row the containment floor kept because its title contains the
     // target's name. Kept and flagged so the agent looks twice.
     // Same presenter as searchResources: one story, two read paths.
-    const visibleIndicesList = selectRawSnapshotVisibleIndices(this.rawSnapshot.candidates);
+    const visibleIndicesList = selectRawSnapshotVisibleIndices(
+      this.rawSnapshot.candidates,
+      this.preferredChannelOrder,
+      (title) => this.titleMatchesAnyTerm(title),
+    );
     const visibleIndicesSet = new Set(visibleIndicesList);
     const view = presentSnapshotForAgent(this.rawSnapshot, visibleIndicesSet);
     const snapshotId = view.snapshot.id;
@@ -2312,9 +2445,11 @@ export class TaskSandbox {
     for (const candidate of truncated) {
       const labelText = showDriveLabel ? resolveDriveLabel(candidate) : undefined;
       const driveSuffix = labelText ? ` · ${labelText}` : "";
+      const sizeText = formatCandidateSize(candidate.sizeBytes);
+      const sizeSuffix = sizeText ? ` · ${sizeText}` : "";
       const posted = candidate.postedAt ? ` · 发布 ${candidate.postedAt}` : "";
       const history = candidate.linkHistory ? ` · ${candidate.linkHistory}` : "";
-      document += `[${candidate.id}] ${candidate.title}${driveSuffix}${posted}${history}\n`;
+      document += `[${candidate.id}] ${candidate.title}${driveSuffix}${sizeSuffix}${posted}${history}\n`;
     }
 
     if (remaining > 0) {
@@ -2344,7 +2479,10 @@ export class TaskSandbox {
 
   /** Read-only view of the pre-warmed subtitle candidates as a structured doc.
    *  Free, repeatable. The agent reads this to pick which subtitle package to land. */
-  viewSubtitleSnapshot(): { document: string; candidateCount: number } {
+  viewSubtitleSnapshot(options?: { recordViewed?: boolean }): { document: string; candidateCount: number } {
+    if (options?.recordViewed !== false) {
+      this.subtitleSnapshotViewed = true;
+    }
     if (!this.subtitleSnapshot || this.subtitleSnapshot.length === 0) {
       return {
         document: "No subtitle candidates were found for this title on assrt.net. Subtitles are optional — proceed with the video alone; do not block or retry on this.",
@@ -2372,6 +2510,25 @@ export class TaskSandbox {
    *  are never reused after they age out. The agent then renames landed files
    *  (moveToSeason/flattenMovie) to ride beside the video. */
   async transferSubtitle(input: {
+    candidateId: number;
+  }): Promise<{
+    status: "succeeded" | "failed";
+    landedFilenames: string[];
+    error?: string;
+    chunksProcessed: number;
+    chunksTotal: number;
+    unattemptedCount: number;
+    chunkDiagnostics: SubtitleChunkDiagnostic[];
+  }> {
+    const run = this.subtitleTransferChain.then(() => this.transferSubtitleSerial(input));
+    this.subtitleTransferChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async transferSubtitleSerial(input: {
     candidateId: number;
   }): Promise<{
     status: "succeeded" | "failed";
@@ -2426,9 +2583,10 @@ export class TaskSandbox {
     // macOS AppleDouble twins (`._name.ass`, a few hundred bytes of resource-fork
     // metadata) ride inside zip-sourced assrt packages and pass the extension filter;
     // they land as junk (真机 2026-09-21). Drop them here too.
-    const subtitleFiles = files.filter(
+    const rawSubtitleFiles = files.filter(
       (file) => SUBTITLE_NAME_PATTERN.test(file.filename) && !file.filename.startsWith("._"),
     );
+    const subtitleFiles = selectPreferredSubtitleVariants(rawSubtitleFiles);
     if (subtitleFiles.length === 0) {
       return {
         status: "failed",
@@ -2486,8 +2644,10 @@ export class TaskSandbox {
           break;
         }
         const refreshed = indexSubtitleFiles(
-          refreshedFiles.filter(
-            (file) => SUBTITLE_NAME_PATTERN.test(file.filename) && !file.filename.startsWith("._"),
+          selectPreferredSubtitleVariants(
+            refreshedFiles.filter(
+              (file) => SUBTITLE_NAME_PATTERN.test(file.filename) && !file.filename.startsWith("._"),
+            ),
           ),
         );
         ({ selected, missing } = selectSubtitleChunk(initial, refreshed, pending, chunkSize));

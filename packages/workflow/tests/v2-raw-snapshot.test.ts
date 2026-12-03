@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { buildSandboxToolSet } from "../src/acquisition-v2/agent-loop.js";
-import { TaskSandbox } from "../src/acquisition-v2/sandbox.js";
+import { selectRawSnapshotVisibleIndices, TaskSandbox } from "../src/acquisition-v2/sandbox.js";
 import { FakeResourceProviderV2 } from "../src/acquisition-v2/fake-provider.js";
 import type { ResourceProviderV2, ResourceSnapshotV2 } from "../src/acquisition-v2/fake-provider.js";
 import { Storage115Simulator } from "../src/acquisition-v2/storage-115-simulator.js";
@@ -871,5 +871,133 @@ describe("multi-brand snapshot rendering in viewResourceSnapshot", () => {
     expect(document).toContain("[p1] 115候选 #1 · 115\n");
     expect(document).toContain("[p60] 115候选 #60 · 115\n");
     expect(document).not.toContain("[p61]");
+  });
+
+  it("interleaves multi-brand rows in preferredChannelOrder so preferred channels appear from line 1", async () => {
+    const quarkRows = Array.from({ length: 5 }, (_, i) => ({
+      id: `q${i + 1}`,
+      title: `夸克 #${i + 1}`,
+      drive: "quark",
+      driveLabel: "夸克",
+    }));
+    const magnetRows = Array.from({ length: 5 }, (_, i) => ({
+      id: `m${i + 1}`,
+      title: `磁力 #${i + 1}`,
+      drive: "magnet",
+      driveLabel: "磁力",
+    }));
+    const provider = new FakeResourceProviderV2({
+      results: {
+        足球教练: [...quarkRows, ...magnetRows],
+      },
+    });
+    const sandbox = new TaskSandbox({
+      provider,
+      need: ["S04E01"],
+      preferredChannelOrder: ["guangya", "magnet", "quark"],
+    });
+    await sandbox.primeRawSnapshot("足球教练");
+    const { document } = sandbox.viewResourceSnapshot();
+
+    const m1Idx = document.indexOf("[m1] 磁力 #1 · 磁力");
+    const q1Idx = document.indexOf("[q1] 夸克 #1 · 夸克");
+    const m2Idx = document.indexOf("[m2] 磁力 #2 · 磁力");
+    const q2Idx = document.indexOf("[q2] 夸克 #2 · 夸克");
+    expect(m1Idx).toBeGreaterThan(-1);
+    expect(m1Idx).toBeLessThan(q1Idx);
+    expect(q1Idx).toBeLessThan(m2Idx);
+    expect(m2Idx).toBeLessThan(q2Idx);
+  });
+
+  it("renders human-readable sizeBytes in multi-brand snapshots when present and omits when absent", async () => {
+    const provider = new FakeResourceProviderV2({
+      results: {
+        足球教练: [
+          {
+            id: "m1",
+            title: "Ted.Lasso.2020.S04.2160p",
+            drive: "magnet",
+            driveLabel: "磁力",
+            sizeBytes: Math.round(20.1 * 1024 ** 3),
+          },
+          {
+            id: "q1",
+            title: "足球教练 第四季",
+            drive: "quark",
+            driveLabel: "夸克",
+          },
+        ],
+      },
+    });
+    const sandbox = new TaskSandbox({ provider, need: ["S04E01"] });
+    await sandbox.primeRawSnapshot("足球教练");
+    const { document } = sandbox.viewResourceSnapshot();
+    expect(document).toContain("[m1] Ted.Lasso.2020.S04.2160p · 磁力 · 20.1 GB\n");
+    expect(document).toContain("[q1] 足球教练 第四季 · 夸克\n");
+  });
+
+  it("partitions matching rows ahead of unrelated Pirate Bay garbage in multi-brand snapshots before slicing to 60 per brand", async () => {
+    const garbageTitles = [
+      "MICROSOFT Office Professional Plus 2021",
+      "Adobe Photoshop 2025 Pre-Activated",
+      "Spider-Man.No.Way.Home.2021.1080p",
+    ];
+    const magnetGarbage = Array.from({ length: 70 }, (_, i) => ({
+      id: `mg_${i + 1}`,
+      title: `${garbageTitles[i % garbageTitles.length]} #${i + 1}`,
+      drive: "magnet",
+      driveLabel: "磁力",
+    }));
+    const realMagnets = Array.from({ length: 5 }, (_, i) => ({
+      id: `mt_${i + 1}`,
+      title: `Tulsa.King.S04E0${i + 1}.2160p.WEB-DL`,
+      drive: "magnet",
+      driveLabel: "磁力",
+    }));
+    const quarkRows = [
+      { id: "q_noise", title: "无关电影合集", drive: "quark", driveLabel: "夸克" },
+      { id: "q_real", title: "塔尔萨之王 第四季 S04", drive: "quark", driveLabel: "夸克" },
+    ];
+    const allCandidates = [...magnetGarbage, ...realMagnets, ...quarkRows];
+
+    // Direct helper check: matching items are partitioned before non-matching per bucket
+    const directIndices = selectRawSnapshotVisibleIndices(
+      allCandidates,
+      ["guangya", "magnet", "quark"],
+      (title) => /tulsa|塔尔萨/i.test(title),
+    );
+    const directIds = directIndices.map((idx) => allCandidates[idx]!.id);
+    // All 5 real Tulsa King magnets appear and preserve relative order ahead of garbage
+    expect(directIds.indexOf("mt_1")).toBeGreaterThan(-1);
+    expect(directIds.indexOf("mt_5")).toBeGreaterThan(directIds.indexOf("mt_1"));
+    expect(directIds.indexOf("mt_5")).toBeLessThan(directIds.indexOf("mg_1"));
+    // Quark bucket also places q_real before q_noise
+    expect(directIds.indexOf("q_real")).toBeLessThan(directIds.indexOf("q_noise"));
+    // Single-brand keeps raw top-120 order without partitioning
+    const singleIndices = selectRawSnapshotVisibleIndices(
+      [...magnetGarbage, ...realMagnets],
+      ["magnet"],
+      (title) => /tulsa/i.test(title),
+    );
+    expect(singleIndices.slice(0, 3)).toEqual([0, 1, 2]);
+
+    // End-to-end TaskSandbox viewResourceSnapshot check
+    const provider = new FakeResourceProviderV2({
+      results: { 塔尔萨之王: allCandidates },
+    });
+    const sandbox = new TaskSandbox({
+      provider,
+      need: ["S04E01"],
+      titleTerms: ["塔尔萨之王", "Tulsa King"],
+      preferredChannelOrder: ["guangya", "magnet", "quark"],
+    });
+    await sandbox.primeRawSnapshot("塔尔萨之王");
+    const { document } = sandbox.viewResourceSnapshot();
+
+    for (let i = 1; i <= 5; i += 1) {
+      expect(document).toContain(`[mt_${i}] Tulsa.King.S04E0${i}.2160p.WEB-DL · 磁力`);
+    }
+    expect(document.indexOf("[mt_5]")).toBeLessThan(document.indexOf("[mg_1]"));
+    expect(document.indexOf("[q_real]")).toBeLessThan(document.indexOf("[q_noise]"));
   });
 });

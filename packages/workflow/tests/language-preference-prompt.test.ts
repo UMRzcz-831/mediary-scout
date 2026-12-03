@@ -28,4 +28,38 @@ describe("language preference — 中文 floor: HARD for TV/anime, SOFT fallback
     expect(buildTvAnimeSystemPrompt({})).not.toContain("LANGUAGE PREFERENCE");
     expect(buildMovieSystemPrompt({})).not.toContain("LANGUAGE PREFERENCE");
   });
+
+  it("tv/anime + external assrt subtitles available: authorizes pairing English release on subtitle-capable drive with assrt subs", () => {
+    const p = buildTvAnimeSystemPrompt({
+      preferredLanguage: "中文",
+      subtitle: true,
+      subtitleCandidateCount: 15,
+    });
+    expect(p).toContain("中文 subtitles — a HARD requirement");
+    expect(p).toContain("EXTERNAL SUBTITLES AVAILABLE (assrt.net — 15 pre-warmed packages)");
+    expect(p).toContain("Call `viewSubtitleSnapshot()` BEFORE deciding the video candidate");
+    expect(p).toContain("BEFORE choosing the video candidate");
+  });
+
+  it("tv/anime without subtitleCandidateCount: omits external-subtitle pairing authorization", () => {
+    const p = buildTvAnimeSystemPrompt({
+      preferredLanguage: "中文",
+      subtitle: true,
+      subtitleCandidateCount: 0,
+    });
+    expect(p).not.toContain("EXTERNAL SUBTITLES AVAILABLE");
+  });
+
+  it("multi-drive tv/anime with assrt subtitles uses imperative BEFORE calling transferCandidate instruction", () => {
+    const p = buildTvAnimeSystemPrompt({
+      preferredLanguage: "中文",
+      subtitle: true,
+      subtitleCandidateCount: 15,
+      drives: [
+        { storageId: "cs_guangya", provider: "guangya", label: "光鸭", space: { totalBytes: 1e12, usedBytes: 0, remainingBytes: 1e12 } },
+        { storageId: "cs_quark", provider: "quark", label: "夸克", space: { totalBytes: 1e12, usedBytes: 0, remainingBytes: 1e12 } },
+      ],
+    });
+    expect(p).toContain("BEFORE calling transferCandidate, call BOTH viewResourceSnapshot() AND viewSubtitleSnapshot()");
+  });
 });

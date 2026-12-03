@@ -1,8 +1,20 @@
 import { memoryTitleKey, type AgentMemory, type AgentMemoryStore } from "../agent-memory.js";
 import { buildReflectionDigest, runMemoryReflection } from "./agent-loop.js";
-import { getStorageBrand, isRegisteredStorageProvider, shortDriveLabel } from "../storage-brands.js";
+import {
+  allowedResourceTypesForKinds,
+  getStorageBrand,
+  isRegisteredStorageProvider,
+  shortDriveLabel,
+} from "../storage-brands.js";
 import type { LanguageModel } from "ai";
-import type { AgentDecision, AuditEvent, ResourceSnapshot, TransferAttempt } from "../domain.js";
+import {
+  formatDriveSpaceSummary,
+  type AgentDecision,
+  type AuditEvent,
+  type ResourceCandidate,
+  type ResourceSnapshot,
+  type TransferAttempt,
+} from "../domain.js";
 import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "../ports.js";
 import type { AcquisitionAgentResult } from "./agent-loop.js";
 import type { AgentToolEvent } from "./activity.js";
@@ -284,9 +296,13 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   const strictRejected = request.userRequest !== undefined;
   // Wrapping HERE (not at the call site) is what makes the pre-warm and every agent
   // searchResources go through the same filter — they all funnel through this adapter.
-  const searchProvider = request.jevJudge
-    ? new JevPrefilterProvider({ inner: request.provider, target: jevTargetOf(request.target), judge: request.jevJudge })
+  const presearchLatinAlias = selectPresearchLatinAlias(request);
+  const presearchProvider = presearchLatinAlias
+    ? wrapPresearchWithLatinAlias(request.provider, request.target.title, presearchLatinAlias)
     : request.provider;
+  const searchProvider = request.jevJudge
+    ? new JevPrefilterProvider({ inner: presearchProvider, target: jevTargetOf(request.target), judge: request.jevJudge })
+    : presearchProvider;
   const provider = new RealResourceProviderV2({
     provider: searchProvider,
     registry,
@@ -379,9 +395,66 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
           now: memoryNow,
         }
       : undefined;
+  let preferredChannelOrder: string[] | undefined;
+  let subtitleCapableChannels: Set<string> | undefined;
+  let primaryDriveChannels: Set<string> | undefined;
+  let primaryDriveLabel: string | undefined;
+  if (request.drives && request.drives.length > 1) {
+    const channelOrder: string[] = [];
+    const seenChannels = new Set<string>();
+    const subCapable = new Set<string>();
+    let hasSubCapableDrive = false;
+    let hasNonSubCapableDrive = false;
+    for (const d of request.drives) {
+      const types = isRegisteredStorageProvider(d.provider)
+        ? allowedResourceTypesForKinds(getStorageBrand(d.provider).resourceProviderKinds)
+        : [];
+      for (const t of types) {
+        if (!seenChannels.has(t)) {
+          seenChannels.add(t);
+          channelOrder.push(t);
+        }
+      }
+      if (typeof d.storage.transferSubtitleUrl === "function") {
+        hasSubCapableDrive = true;
+        for (const t of types) subCapable.add(t);
+      } else {
+        hasNonSubCapableDrive = true;
+      }
+    }
+    if (channelOrder.length > 1) {
+      preferredChannelOrder = channelOrder;
+    }
+    if (hasSubCapableDrive && hasNonSubCapableDrive && subCapable.size > 0) {
+      subtitleCapableChannels = subCapable;
+    }
+    const primaryDrive = request.drives.find((d) => !formatDriveSpaceSummary(d.space).overQuota);
+    if (primaryDrive && isRegisteredStorageProvider(primaryDrive.provider)) {
+      const primaryTypes = allowedResourceTypesForKinds(
+        getStorageBrand(primaryDrive.provider).resourceProviderKinds,
+      );
+      const primarySet = new Set<string>(primaryTypes);
+      const hasOtherBrandChannels = request.drives.some((d) => {
+        if (d.storageId === primaryDrive.storageId || !isRegisteredStorageProvider(d.provider)) {
+          return false;
+        }
+        return allowedResourceTypesForKinds(
+          getStorageBrand(d.provider).resourceProviderKinds,
+        ).some((t) => !primarySet.has(t));
+      });
+      if (hasOtherBrandChannels && primarySet.size > 0) {
+        primaryDriveChannels = primarySet;
+        primaryDriveLabel = primaryDrive.label;
+      }
+    }
+  }
   const sandbox = new TaskSandbox({
     provider,
     storage,
+    ...(preferredChannelOrder ? { preferredChannelOrder } : {}),
+    ...(subtitleCapableChannels ? { subtitleCapableChannels } : {}),
+    ...(primaryDriveChannels ? { primaryDriveChannels } : {}),
+    ...(primaryDriveLabel ? { primaryDriveLabel } : {}),
     // The agent names aliases, never urls. Two PanSou titles of one share only
     // meet here, via the registry the provider recorded them under.
     linkOf: (id) => resourceLinkKey(String(registry.get(id)?.providerPayload?.["url"] ?? "")),
@@ -652,7 +725,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     try {
       await sandbox.primeSubtitleSnapshot(request.target.title, subtitleProvider);
       // Feed the prompt pointer line (the 活期文档 twin of prefetchedCandidateCount).
-      subtitleCandidateCount = sandbox.viewSubtitleSnapshot().candidateCount;
+      subtitleCandidateCount = sandbox.viewSubtitleSnapshot({ recordViewed: false }).candidateCount;
     } catch {
       // assrt unavailable → empty snapshot; the subtitle tools still register
       // (viewSubtitleSnapshot will show "no snapshot"), agent decides from there.
@@ -1033,4 +1106,180 @@ async function loadMemoryForRun(
     console.log(`[memory] run ${request.workflowRunId} load failed (no memory this run): ${error instanceof Error ? error.message : String(error)}`);
     return undefined;
   }
+}
+
+const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
+const NON_LATIN_SCRIPT_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
+const LATIN_WORD_RE = /[A-Za-z]{2,}/;
+const BTIH_KEY_RE = /urn:btih:([0-9a-z]+)/i;
+
+function brandSupportsMagnet(provider: string | undefined): boolean {
+  if (!provider || !isRegisteredStorageProvider(provider)) return false;
+  return allowedResourceTypesForKinds(getStorageBrand(provider).resourceProviderKinds).includes("magnet");
+}
+
+function isMagnetCapableRequest(request: RunAcquisitionV2Request): boolean {
+  if (request.drives && request.drives.length > 0) {
+    return request.drives.some((d) => brandSupportsMagnet(d.provider));
+  }
+  return brandSupportsMagnet(request.storageProvider);
+}
+
+/**
+ * Pick the first clean Latin/ASCII alias when pre-warming a non-CN CJK-titled work
+ * on a magnet-capable drive (e.g. `塔尔萨之王` -> `Tulsa King`), so English magnet
+ * indexers like Prowlarr/TPB still return relevant candidates during pre-warm.
+ */
+export function selectPresearchLatinAlias(request: RunAcquisitionV2Request): string | undefined {
+  if (request.stagingRecovery) return undefined;
+  if (!isMagnetCapableRequest(request)) return undefined;
+  const title = request.target.title.trim();
+  if (!CJK_CHAR_RE.test(title)) return undefined;
+  const origins = request.originCountries ?? [];
+  const isPurelyCn = origins.length > 0 && origins.every((c) => c.trim().toUpperCase() === "CN");
+  if (isPurelyCn) return undefined;
+  for (const rawAlias of request.target.aliases) {
+    const alias = rawAlias.trim();
+    if (!alias) continue;
+    if (alias.toLowerCase() === title.toLowerCase()) continue;
+    if (NON_LATIN_SCRIPT_RE.test(alias)) continue;
+    if (LATIN_WORD_RE.test(alias)) return alias;
+  }
+  return undefined;
+}
+
+function candidateDedupeKey(candidate: ResourceCandidate): string {
+  const payloadHash = candidate.providerPayload?.["infoHash"];
+  if (typeof payloadHash === "string" && payloadHash.trim() !== "") {
+    return `btih:${payloadHash.trim().toLowerCase()}`;
+  }
+  const url = candidate.providerPayload?.["url"];
+  if (typeof url === "string" && url.trim() !== "") {
+    const trimmed = url.trim();
+    const match = BTIH_KEY_RE.exec(trimmed);
+    if (match) return `btih:${match[1]!.toLowerCase()}`;
+    return `url:${trimmed}`;
+  }
+  return `id:${candidate.id}`;
+}
+
+function dedupeCandidates(candidates: ResourceCandidate[]): ResourceCandidate[] {
+  const seenKeys = new Set<string>();
+  const out: ResourceCandidate[] = [];
+  for (const candidate of candidates) {
+    const key = candidateDedupeKey(candidate);
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    out.push(candidate);
+  }
+  return out;
+}
+
+function mergePrimaryAndAliasMagnets(
+  primary: ResourceSnapshot,
+  aliasMagnets: ResourceCandidate[],
+  aliasSourceHealth: ResourceSnapshot["sourceHealth"],
+): ResourceSnapshot {
+  const seenKeys = new Set<string>(primary.candidates.map(candidateDedupeKey));
+  const seenIds = new Set<string>(primary.candidates.map((c) => c.id));
+  const appended: ResourceCandidate[] = [];
+  let aliasCounter = 0;
+
+  for (const candidate of aliasMagnets) {
+    const key = candidateDedupeKey(candidate);
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+
+    aliasCounter += 1;
+    let nextId = `${primary.id}_alias_${aliasCounter}`;
+    while (seenIds.has(nextId)) {
+      aliasCounter += 1;
+      nextId = `${primary.id}_alias_${aliasCounter}`;
+    }
+    seenIds.add(nextId);
+
+    appended.push({
+      ...candidate,
+      id: nextId,
+      snapshotId: primary.id,
+      index: primary.candidates.length + appended.length,
+    });
+  }
+
+  if (appended.length === 0) {
+    return primary;
+  }
+
+  let sourceHealth = primary.sourceHealth;
+  const primaryUnusable =
+    primary.sourceHealth !== undefined &&
+    primary.sourceHealth.status !== "healthy" &&
+    primary.sourceHealth.status !== "degraded";
+  const aliasUsable =
+    aliasSourceHealth === undefined ||
+    aliasSourceHealth.status === "healthy" ||
+    aliasSourceHealth.status === "degraded";
+  if (primaryUnusable && aliasUsable) {
+    sourceHealth = {
+      status: "degraded",
+      unhealthySources: primary.sourceHealth!.unhealthySources,
+    };
+  }
+
+  return {
+    ...primary,
+    candidates: [...primary.candidates, ...appended],
+    ...(sourceHealth !== undefined ? { sourceHealth } : {}),
+  };
+}
+
+function wrapPresearchWithLatinAlias(
+  inner: ResourceProvider,
+  rawTitle: string,
+  latinAlias: string,
+): ResourceProvider {
+  return {
+    async search(input) {
+      if (input.keyword !== rawTitle) {
+        return inner.search(input);
+      }
+      const [primaryResult, aliasResult] = await Promise.allSettled([
+        inner.search(input),
+        inner.search({ ...input, keyword: latinAlias }),
+      ]);
+      if (primaryResult.status !== "fulfilled") {
+        if (aliasResult.status === "fulfilled") {
+          const aliasMagnets = dedupeCandidates(
+            aliasResult.value.candidates.filter((c) => c.type === "magnet"),
+          );
+          if (aliasMagnets.length > 0) {
+            const aliasSnap = aliasResult.value;
+            return {
+              ...aliasSnap,
+              keyword: input.keyword,
+              candidates: aliasMagnets.map((candidate, index) => ({
+                ...candidate,
+                snapshotId: aliasSnap.id,
+                index,
+              })),
+              sourceHealth: {
+                status: "degraded",
+                unhealthySources: ["primary"],
+              },
+            };
+          }
+        }
+        throw primaryResult.reason;
+      }
+      const primary = primaryResult.value;
+      if (aliasResult.status !== "fulfilled") {
+        return primary;
+      }
+      const aliasMagnets = aliasResult.value.candidates.filter((c) => c.type === "magnet");
+      if (aliasMagnets.length === 0) {
+        return primary;
+      }
+      return mergePrimaryAndAliasMagnets(primary, aliasMagnets, aliasResult.value.sourceHealth);
+    },
+  };
 }

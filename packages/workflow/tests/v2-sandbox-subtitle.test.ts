@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { SUBTITLE_RENEWAL_CHUNK_SIZE, TaskSandbox } from "../src/acquisition-v2/sandbox.js";
+import { selectPreferredSubtitleVariants } from "../src/acquisition-v2/subtitle-renewal.js";
 import { FakeResourceProviderV2 } from "../src/acquisition-v2/fake-provider.js";
 import { Storage115Simulator, type TransferAttemptResult } from "../src/acquisition-v2/storage-115-simulator.js";
 import { Pan115AuthError } from "../src/pan115-cookie-client.js";
@@ -721,5 +722,442 @@ describe("renameSubtitle — batch shape (压测发现:77 集逐文件改名导�
   it("empty renames array is rejected loudly (agent must decide pairings first)", async () => {
     const { sandbox } = await createSubtitleSandbox();
     await expect(sandbox.renameSubtitle({ renames: [] })).rejects.toThrow(/empty|至少/i);
+  });
+});
+
+describe("SANDBOX_CHECK_SUBTITLES_FIRST guard in multi-drive mode", () => {
+  it("refuses transferring non-subtitle-capable channel (quark) before viewSubtitleSnapshot, allows magnet, and allows quark after viewing", async () => {
+    const provider = new FakeResourceProviderV2({
+      results: {
+        Ted: [
+          { id: "c_quark", title: "足球教练 第四季 中字", drive: "quark", driveLabel: "夸克" },
+          { id: "c_magnet", title: "Ted.Lasso.S04.2160p", drive: "magnet", driveLabel: "磁力" },
+        ],
+      },
+    });
+    const storage = new Storage115Simulator({
+      packs: {
+        c_quark: { files: [{ path: "S04E01.mkv", sizeBytes: 100 }] },
+        c_magnet: { files: [{ path: "Ted.Lasso.S04E01.mkv", sizeBytes: 100 }] },
+      },
+    });
+    const stagingDirectoryId = await storage.createDirectory({ name: "staging", parentId: "root" });
+    const seasonDir = await storage.createDirectory({ name: "Season 4", parentId: "root" });
+    const sandbox = new TaskSandbox({
+      provider,
+      storage,
+      stagingDirectoryId,
+      targetSeasonDirectoryIds: { 4: seasonDir },
+      need: ["S04E01"],
+      subtitleCapableChannels: new Set(["guangya", "magnet"]),
+    });
+    const assrt = makeAssrtProvider([{ id: 733889, title: "足球教练 第四季", lang: "英 简 双语" }], {});
+    await sandbox.primeSubtitleSnapshot("Ted Lasso", assrt);
+    // System probe ({ recordViewed: false }) must NOT mark subtitle snapshot as viewed by agent.
+    expect(sandbox.viewSubtitleSnapshot({ recordViewed: false }).candidateCount).toBe(1);
+
+    const searchRes = await sandbox.searchResources("Ted");
+    const snapId = searchRes.snapshot!.id;
+
+    // Non-subtitle-capable channel (quark) is refused before viewSubtitleSnapshot()
+    await expect(
+      sandbox.transferCandidate({ snapshotId: snapId, candidateId: "c_quark" }),
+    ).rejects.toThrow(/SANDBOX_CHECK_SUBTITLES_FIRST/);
+
+    // Subtitle-capable channel (magnet) is NOT blocked
+    const magRes = await sandbox.transferCandidate({ snapshotId: snapId, candidateId: "c_magnet" });
+    expect(magRes.attempt.status).toBe("succeeded");
+
+    // Once agent calls viewSubtitleSnapshot(), quark transfer is allowed (fallback path works)
+    sandbox.viewSubtitleSnapshot();
+    const quarkRes = await sandbox.transferCandidate({ snapshotId: snapId, candidateId: "c_quark" });
+    expect(quarkRes.attempt.status).toBe("succeeded");
+  });
+});
+
+describe("SANDBOX_TRY_PRIMARY_DRIVE_FIRST gate in multi-drive mode", () => {
+  it("refuses jumping to quark without reason or with convenience excuse when matching primary-drive candidates exist", async () => {
+    const provider = new FakeResourceProviderV2({
+      results: {
+        Ted: [
+          { id: "c_quark", title: "足球教练 第四季 中字", drive: "quark", driveLabel: "夸克" },
+          { id: "c_magnet", title: "Ted.Lasso.S04.2160p", drive: "magnet", driveLabel: "磁力", sizeBytes: 20 * 1024 ** 3 },
+        ],
+      },
+    });
+    const storage = new Storage115Simulator({
+      packs: {
+        c_quark: { files: [{ path: "S04E01.mkv", sizeBytes: 100 }] },
+        c_magnet: { files: [{ path: "Ted.Lasso.S04E01.mkv", sizeBytes: 100 }] },
+      },
+    });
+    const stagingDirectoryId = await storage.createDirectory({ name: "staging", parentId: "root" });
+    const seasonDir = await storage.createDirectory({ name: "Season 4", parentId: "root" });
+    const sandbox = new TaskSandbox({
+      provider,
+      storage,
+      stagingDirectoryId,
+      targetSeasonDirectoryIds: { 4: seasonDir },
+      need: ["S04E01"],
+      titleTerms: ["Ted Lasso", "足球教练"],
+      subtitleCapableChannels: new Set(["guangya", "magnet"]),
+      primaryDriveChannels: new Set(["guangya", "magnet"]),
+      primaryDriveLabel: "光鸭云盘",
+    });
+    const assrt = makeAssrtProvider([{ id: 733889, title: "足球教练 第四季", lang: "英 简 双语" }], {});
+    await sandbox.primeSubtitleSnapshot("Ted Lasso", assrt);
+    sandbox.viewSubtitleSnapshot();
+    const searchRes = await sandbox.searchResources("Ted");
+    const snapId = searchRes.snapshot!.id;
+
+    // 1. Jumping to quark without fallbackReason is refused
+    await expect(
+      sandbox.transferCandidate({ snapshotId: snapId, candidateId: "c_quark" }),
+    ).rejects.toThrow(/SANDBOX_TRY_PRIMARY_DRIVE_FIRST/);
+
+    // 2. Convenience excuse ("夸克自带内封字幕更方便") is also refused while assrt subs exist
+    await expect(
+      sandbox.transferCandidate({
+        snapshotId: snapId,
+        candidateId: "c_quark",
+        fallbackReason: "夸克自带内封中字更方便一步到位",
+      }),
+    ).rejects.toThrow(/SANDBOX_TRY_PRIMARY_DRIVE_FIRST/);
+
+    // 3. Trying the primary-drive candidate succeeds and unlocks fallback afterward
+    const magRes = await sandbox.transferCandidate({ snapshotId: snapId, candidateId: "c_magnet" });
+    expect(magRes.attempt.status).toBe("succeeded");
+
+    const quarkAfter = await sandbox.transferCandidate({ snapshotId: snapId, candidateId: "c_quark" });
+    expect(quarkAfter.attempt.status).toBe("succeeded");
+  });
+
+  it("allows genuine non-convenience fallbackReason and skips gate when no primary-drive candidate matches titleTerms", async () => {
+    const provider = new FakeResourceProviderV2({
+      results: {
+        WithNoise: [
+          { id: "c_quark", title: "足球教练 第四季 中字", drive: "quark", driveLabel: "夸克" },
+          { id: "c_magnet_noise", title: "Unrelated.Show.S01.1080p", drive: "magnet", driveLabel: "磁力" },
+        ],
+        WithMatch: [
+          { id: "c_quark2", title: "足球教练 第四季 中字", drive: "quark", driveLabel: "夸克" },
+          { id: "c_magnet2", title: "Ted.Lasso.S03.1080p", drive: "magnet", driveLabel: "磁力" },
+        ],
+      },
+    });
+    const storage = new Storage115Simulator({
+      packs: {
+        c_quark: { files: [{ path: "S04E01.mkv", sizeBytes: 100 }] },
+        c_quark2: { files: [{ path: "S04E02.mkv", sizeBytes: 100 }] },
+      },
+    });
+    const stagingDirectoryId = await storage.createDirectory({ name: "staging", parentId: "root" });
+    const seasonDir = await storage.createDirectory({ name: "Season 4", parentId: "root" });
+    const sandbox = new TaskSandbox({
+      provider,
+      storage,
+      stagingDirectoryId,
+      targetSeasonDirectoryIds: { 4: seasonDir },
+      need: ["S04E01", "S04E02"],
+      titleTerms: ["Ted Lasso", "足球教练"],
+      primaryDriveChannels: new Set(["guangya", "magnet"]),
+      primaryDriveLabel: "光鸭云盘",
+    });
+
+    // No primary-drive candidate matches titleTerms -> gate does not fire
+    const noiseSnap = await sandbox.searchResources("WithNoise");
+    const r1 = await sandbox.transferCandidate({ snapshotId: noiseSnap.snapshot!.id, candidateId: "c_quark" });
+    expect(r1.attempt.status).toBe("succeeded");
+
+    // Genuine fallbackReason (e.g. wrong season on magnet) is allowed
+    const matchSnap = await sandbox.searchResources("WithMatch");
+    const r2 = await sandbox.transferCandidate({
+      snapshotId: matchSnap.snapshot!.id,
+      candidateId: "c_quark2",
+      fallbackReason: "磁力候选中只有第3季资源，不包含第4季",
+    });
+    expect(r2.attempt.status).toBe("succeeded");
+  });
+
+  it("does NOT unlock Quark when primary drive throws a transport/setup error", async () => {
+    const provider = new FakeResourceProviderV2({
+      results: {
+        Tulsa: [
+          { id: "g1", title: "塔尔萨之王 S04", drive: "guangya", driveLabel: "光鸭" },
+          { id: "m1", title: "Tulsa.King.S04.2160p", drive: "magnet", driveLabel: "磁力" },
+          { id: "q1", title: "塔尔萨之王 第四季 中字", drive: "quark", driveLabel: "夸克" },
+        ],
+      },
+    });
+    const storage = new Storage115Simulator({
+      packs: {
+        q1: { files: [{ path: "S04E01.mkv", sizeBytes: 100 }] },
+      },
+    });
+    const origTransfer = storage.transferCandidate.bind(storage);
+    storage.transferCandidate = async (input) => {
+      if (input.candidateId === "g1") {
+        throw new Error("fetch failed");
+      }
+      return origTransfer(input);
+    };
+    const stagingDirectoryId = await storage.createDirectory({ name: "staging", parentId: "root" });
+    const seasonDir = await storage.createDirectory({ name: "Season 4", parentId: "root" });
+    const sandbox = new TaskSandbox({
+      provider,
+      storage,
+      stagingDirectoryId,
+      targetSeasonDirectoryIds: { 4: seasonDir },
+      need: ["S04E01"],
+      titleTerms: ["塔尔萨之王", "Tulsa King"],
+      subtitleCapableChannels: new Set(["guangya", "magnet"]),
+      primaryDriveChannels: new Set(["guangya", "magnet"]),
+      primaryDriveLabel: "光鸭云盘",
+    });
+    const assrt = makeAssrtProvider([{ id: 800001, title: "塔尔萨之王 第四季", lang: "英 简 双语" }], {});
+    await sandbox.primeSubtitleSnapshot("Tulsa King", assrt);
+    sandbox.viewSubtitleSnapshot();
+    const searchRes = await sandbox.searchResources("Tulsa");
+    const snapId = searchRes.snapshot!.id;
+
+    // Transport error thrown on g1
+    await expect(
+      sandbox.transferCandidate({ snapshotId: snapId, candidateId: "g1" }),
+    ).rejects.toThrow("fetch failed");
+
+    // Quark is still locked without a valid fallbackReason (and g1 remains in untriedPrimary)
+    let gateError = "";
+    try {
+      await sandbox.transferCandidate({ snapshotId: snapId, candidateId: "q1" });
+    } catch (err) {
+      gateError = err instanceof Error ? err.message : String(err);
+    }
+    expect(gateError).toMatch(/SANDBOX_TRY_PRIMARY_DRIVE_FIRST/);
+    expect(gateError).toContain("[g1]");
+    expect(gateError).toContain("[m1]");
+
+    // Convenience reason is also still refused
+    await expect(
+      sandbox.transferCandidate({
+        snapshotId: snapId,
+        candidateId: "q1",
+        fallbackReason: "夸克自带内封字幕更省事",
+      }),
+    ).rejects.toThrow(/SANDBOX_TRY_PRIMARY_DRIVE_FIRST/);
+  });
+
+  it("after 1 failed primary attempt, still requires a 2nd untried primary attempt or a non-convenience fallbackReason", async () => {
+    const provider = new FakeResourceProviderV2({
+      results: {
+        Tulsa: [
+          { id: "g1", title: "塔尔萨之王 S04 分享1", drive: "guangya", driveLabel: "光鸭" },
+          { id: "g2", title: "塔尔萨之王 S04 分享2", drive: "guangya", driveLabel: "光鸭" },
+          { id: "m1", title: "Tulsa.King.S04.2160p", drive: "magnet", driveLabel: "磁力" },
+          { id: "q1", title: "塔尔萨之王 第四季 中字", drive: "quark", driveLabel: "夸克" },
+        ],
+      },
+    });
+    const makeStorage = async () => {
+      const storage = new Storage115Simulator({
+        packs: {
+          q1: { files: [{ path: "S04E01.mkv", sizeBytes: 100 }] },
+        },
+        failureMessages: {
+          g1: "分享链接已过期",
+          g2: "分享链接已取消",
+        },
+      });
+      const stagingDirectoryId = await storage.createDirectory({ name: "staging", parentId: "root" });
+      const seasonDir = await storage.createDirectory({ name: "Season 4", parentId: "root" });
+      const sandbox = new TaskSandbox({
+        provider,
+        storage,
+        stagingDirectoryId,
+        targetSeasonDirectoryIds: { 4: seasonDir },
+        need: ["S04E01"],
+        titleTerms: ["塔尔萨之王", "Tulsa King"],
+        subtitleCapableChannels: new Set(["guangya", "magnet"]),
+        primaryDriveChannels: new Set(["guangya", "magnet"]),
+        primaryDriveLabel: "光鸭云盘",
+      });
+      const assrt = makeAssrtProvider([{ id: 800001, title: "塔尔萨之王 第四季", lang: "英 简 双语" }], {});
+      await sandbox.primeSubtitleSnapshot("Tulsa King", assrt);
+      sandbox.viewSubtitleSnapshot();
+      const searchRes = await sandbox.searchResources("Tulsa");
+      return { sandbox, snapId: searchRes.snapshot!.id };
+    };
+
+    // Case A: 1 failed primary attempt -> retrying same id still leaves size=1, quark still blocked
+    // until a 2nd distinct primary candidate is attempted
+    {
+      const { sandbox, snapId } = await makeStorage();
+      const firstFail = await sandbox.transferCandidate({ snapshotId: snapId, candidateId: "g1" });
+      expect(firstFail.attempt.status).toBe("failed");
+
+      // Retrying the exact same g1 does not satisfy the 2-distinct-candidates threshold
+      const retrySame = await sandbox.transferCandidate({ snapshotId: snapId, candidateId: "g1" });
+      expect(retrySame.attempt.status).toBe("failed");
+
+      let gateError = "";
+      try {
+        await sandbox.transferCandidate({ snapshotId: snapId, candidateId: "q1" });
+      } catch (err) {
+        gateError = err instanceof Error ? err.message : String(err);
+      }
+      expect(gateError).toMatch(/SANDBOX_TRY_PRIMARY_DRIVE_FIRST/);
+      expect(gateError).not.toContain("[g1]");
+      expect(gateError).toContain("[g2]");
+      expect(gateError).toContain("[m1]");
+
+      // Convenience excuse still refused
+      await expect(
+        sandbox.transferCandidate({
+          snapshotId: snapId,
+          candidateId: "q1",
+          fallbackReason: "杜比DV一步到位",
+        }),
+      ).rejects.toThrow(/SANDBOX_TRY_PRIMARY_DRIVE_FIRST/);
+
+      // Trying a 2nd untried primary candidate (g2) unlocks Quark even without fallbackReason
+      const secondFail = await sandbox.transferCandidate({ snapshotId: snapId, candidateId: "g2" });
+      expect(secondFail.attempt.status).toBe("failed");
+
+      const quarkAfterTwo = await sandbox.transferCandidate({ snapshotId: snapId, candidateId: "q1" });
+      expect(quarkAfterTwo.attempt.status).toBe("succeeded");
+    }
+
+    // Case B: 1 failed primary attempt + valid non-convenience fallbackReason is allowed
+    {
+      const { sandbox, snapId } = await makeStorage();
+      const firstFail = await sandbox.transferCandidate({ snapshotId: snapId, candidateId: "g1" });
+      expect(firstFail.attempt.status).toBe("failed");
+
+      const quarkWithReason = await sandbox.transferCandidate({
+        snapshotId: snapId,
+        candidateId: "q1",
+        fallbackReason: "g1光鸭分享已过期，其余优先盘候选均缺少第4季全集",
+      });
+      expect(quarkWithReason.attempt.status).toBe("succeeded");
+    }
+  });
+
+  it("selectPreferredSubtitleVariants keeps 1 preferred variant per episode/movie and preserves identical twins", () => {
+    const nineVariants = [
+      { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.CHS.ass" },
+      { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.CHS.srt" },
+      { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.CHT.ass" },
+      { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.CHT.srt" },
+      { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.EN&CHS.ass" },
+      { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.EN&CHS.srt" },
+      { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.EN&CHT.ass" },
+      { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.EN&CHT.srt" },
+      { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.EN.srt" },
+    ];
+    expect(selectPreferredSubtitleVariants(nineVariants).map((item) => item.filename)).toEqual([
+      "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.EN&CHS.ass",
+    ]);
+
+    const multiEpisode = [
+      { filename: "Show.S01E01.CHT.ass" },
+      { filename: "Show.S01E01.CHS.srt" },
+      { filename: "Show.S01E02.EN.srt" },
+      { filename: "Show.S01E02.EN&CHS.srt" },
+      { filename: "Show.S01E02.EN&CHS.ass" },
+    ];
+    expect(selectPreferredSubtitleVariants(multiEpisode).map((item) => item.filename)).toEqual([
+      "Show.S01E01.CHS.srt",
+      "Show.S01E02.EN&CHS.ass",
+    ]);
+
+    const movieVariants = [
+      { filename: "The.Matrix.1999.EN.srt" },
+      { filename: "The.Matrix.1999.CHT.ass" },
+      { filename: "The.Matrix.1999.CHS.ass" },
+    ];
+    expect(selectPreferredSubtitleVariants(movieVariants).map((item) => item.filename)).toEqual([
+      "The.Matrix.1999.CHS.ass",
+    ]);
+
+    const identicalTwins = [
+      { filename: "Show.S01E24.ass", url: "u1" },
+      { filename: "Show.S01E24.ass", url: "u2" },
+    ];
+    expect(selectPreferredSubtitleVariants(identicalTwins)).toHaveLength(2);
+  });
+
+  it("sandbox.transferSubtitle transfers only 1 preferred variant from a 9-variant assrt episode package", async () => {
+    const provider = new FakeResourceProviderV2({ results: { title: [] } });
+    const storage = new Storage115Simulator({ packs: {} });
+    const stagingDirectoryId = await storage.createDirectory({ name: "staging", parentId: "root" });
+    const sentFilenames: string[] = [];
+    storage.transferSubtitleUrls = async (input) => {
+      sentFilenames.push(...input.files.map((file) => file.filename));
+      return input.files.map((file, index) => ({
+        filename: file.filename,
+        status: "succeeded" as const,
+        materializedFileIds: [`sub-${index}`],
+      }));
+    };
+    const assrt = makeAssrtProvider(
+      [{ id: 733847, title: "Ted.Lasso.S04E09", lang: "简繁英" }],
+      {
+        733847: [
+          { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.CHS.ass", url: "https://assrt.test/1" },
+          { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.CHS.srt", url: "https://assrt.test/2" },
+          { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.CHT.ass", url: "https://assrt.test/3" },
+          { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.CHT.srt", url: "https://assrt.test/4" },
+          { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.EN&CHS.ass", url: "https://assrt.test/5" },
+          { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.EN&CHS.srt", url: "https://assrt.test/6" },
+          { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.EN&CHT.ass", url: "https://assrt.test/7" },
+          { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.EN&CHT.srt", url: "https://assrt.test/8" },
+          { filename: "Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.EN.srt", url: "https://assrt.test/9" },
+        ],
+      },
+    );
+    const sandbox = new TaskSandbox({ provider, storage, stagingDirectoryId, targetSeasonDirectoryIds: {}, need: [] });
+    await sandbox.primeSubtitleSnapshot("Ted Lasso", assrt);
+
+    const result = await sandbox.transferSubtitle({ candidateId: 733847 });
+    expect(result.status).toBe("succeeded");
+    expect(sentFilenames).toEqual(["Ted.Lasso.S04E09.1080p.WEB.h264-ETHEL.EN&CHS.ass"]);
+  });
+
+  it("serializes concurrent transferSubtitle calls so they run strictly one after another", async () => {
+    const provider = new FakeResourceProviderV2({ results: { title: [] } });
+    const storage = new Storage115Simulator({ packs: {} });
+    const stagingDirectoryId = await storage.createDirectory({ name: "staging", parentId: "root" });
+    const events: string[] = [];
+    storage.transferSubtitleUrls = async (input) => {
+      const tag = input.files[0]?.filename.includes("E01") ? "1" : "2";
+      events.push(`start:${tag}`);
+      await new Promise((resolve) => setTimeout(resolve, tag === "1" ? 25 : 5));
+      events.push(`end:${tag}`);
+      return input.files.map((file, index) => ({
+        filename: file.filename,
+        status: "succeeded" as const,
+        materializedFileIds: [`sub-${tag}-${index}`],
+      }));
+    };
+    const assrt = makeAssrtProvider(
+      [
+        { id: 1, title: "Show.S01E01", lang: "简" },
+        { id: 2, title: "Show.S01E02", lang: "简" },
+      ],
+      {
+        1: [{ filename: "Show.S01E01.CHS.ass", url: "https://assrt.test/e01" }],
+        2: [{ filename: "Show.S01E02.CHS.ass", url: "https://assrt.test/e02" }],
+      },
+    );
+    const sandbox = new TaskSandbox({ provider, storage, stagingDirectoryId, targetSeasonDirectoryIds: {}, need: [] });
+    await sandbox.primeSubtitleSnapshot("Show", assrt);
+
+    const [r1, r2] = await Promise.all([
+      sandbox.transferSubtitle({ candidateId: 1 }),
+      sandbox.transferSubtitle({ candidateId: 2 }),
+    ]);
+
+    expect(r1.status).toBe("succeeded");
+    expect(r2.status).toBe("succeeded");
+    expect(events).toEqual(["start:1", "end:1", "start:2", "end:2"]);
   });
 });

@@ -28,9 +28,44 @@ const API_HOST = "https://api.guangyapan.com";
 
 const DEFAULT_LIST_PAGE_SIZE = 100;
 const DEFAULT_HTTP_TIMEOUT_MS = 20_000;
+const DEFAULT_RETRY_BACKOFF_MS = [500, 1500] as const;
+const DEFAULT_TEST_RETRY_BACKOFF_MS = [0, 0] as const;
 /** HTTP 200 envelope codes that mean the access_token is expired (per official
  *  guangyapan-drive v1.0.2 `src/api-client.mjs`: `const AUTH_CODES = new Set([110, 117, 118])`). */
 const GUANGYA_AUTH_EXPIRED_CODES = new Set([110, 117, 118]);
+
+type GuangYaRetryMode = "read" | "preconnect";
+
+const IDEMPOTENT_READ_PATHS = new Set([
+  "/userres/v1/file/get_file_list",
+  "/userres/v1/get_share_access_token",
+  "/userres/v1/get_share_page_files_list",
+  "/userres/v1/get_task_status",
+  "/cloudcollection/v1/resolve_res",
+  "/cloudcollection/v1/list_task",
+  "/assets/v1/get_assets",
+  "/nd.bizuserres.s/v1/get_res_download_url",
+]);
+
+const PRE_CONNECT_CODES = new Set([
+  "UND_ERR_CONNECT_TIMEOUT",
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+]);
+
+const READ_TRANSIENT_CODES = new Set([
+  ...PRE_CONNECT_CODES,
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "ABORT_ERR",
+]);
+
+const READ_TRANSIENT_NAMES = new Set(["AbortError", "TimeoutError"]);
+const PRE_CONNECT_MSG_RE = /\b(?:UND_ERR_CONNECT_TIMEOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN)\b/;
+const READ_TRANSIENT_MSG_RE =
+  /\b(?:UND_ERR_CONNECT_TIMEOUT|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED|ENOTFOUND|AbortError|TimeoutError)\b/;
+const FETCH_FAILED_MSG_RE = /\bfetch failed\b/i;
 
 /** A directory listing entry from get_file_list. */
 export interface GuangYaItem {
@@ -90,6 +125,10 @@ export interface GuangYaClientOptions {
   onTokensRefreshed?: (tokens: GuangYaTokens) => void | Promise<void>;
   /** Injectable for tests; defaults to global fetch. */
   fetchImpl?: GuangYaFetch;
+  /** Per-retry backoff delays (ms). Length caps retry count (default [500, 1500], or [0, 0] with custom fetchImpl). */
+  retryBackoffMs?: number[];
+  /** Injectable sleep for tests; defaults to setTimeout-based delay. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 /**
@@ -153,6 +192,8 @@ export class GuangYaClient {
   private readonly deviceId: string;
   private readonly onTokensRefreshed: ((tokens: GuangYaTokens) => void | Promise<void>) | undefined;
   private readonly fetchImpl: GuangYaFetch;
+  private readonly retryBackoffMs: readonly number[];
+  private readonly sleep: (ms: number) => Promise<void>;
 
   constructor(options: GuangYaClientOptions) {
     // Trim tokens defensively (mirrors TianyiClient): the credential extraction now
@@ -164,6 +205,12 @@ export class GuangYaClient {
     this.deviceId = options.deviceId?.trim() || generateGuangYaDeviceId();
     this.onTokensRefreshed = options.onTokensRefreshed;
     this.fetchImpl = options.fetchImpl ?? ((url, init) => fetchWithTimeout(url, init, DEFAULT_HTTP_TIMEOUT_MS));
+    this.retryBackoffMs = [
+      ...(options.retryBackoffMs ?? (options.fetchImpl ? DEFAULT_TEST_RETRY_BACKOFF_MS : DEFAULT_RETRY_BACKOFF_MS)),
+    ];
+    this.sleep =
+      options.sleep ??
+      ((ms) => (ms > 0 ? new Promise<void>((resolve) => setTimeout(resolve, ms)) : Promise.resolve()));
   }
 
   /** GET account/v1/user/me (Bearer); refresh+retry once on 401. Returns `sub`. */
@@ -176,10 +223,14 @@ export class GuangYaClient {
   }
 
   private async getMeSub(retried: boolean): Promise<string> {
-    const response = await this.fetchImpl(`${AUTH_HOST}/v1/user/me`, {
-      method: "GET",
-      headers: this.authHeaders(),
-    });
+    const response = await this.fetchWithRetry(
+      `${AUTH_HOST}/v1/user/me`,
+      {
+        method: "GET",
+        headers: this.authHeaders(),
+      },
+      "read",
+    );
     if (response.status === 401) {
       if (retried) {
         throw new GuangYaAuthError("GUANGYA_VALIDATE_FAILED: 401 after refresh");
@@ -412,11 +463,16 @@ export class GuangYaClient {
    * failure, plain Error otherwise) carrying the server msg.
    */
   private async postAPI(path: string, body: unknown, retried = false, envelope?: { top?: unknown }): Promise<unknown> {
-    const response = await this.fetchImpl(`${API_HOST}${path}`, {
-      method: "POST",
-      headers: this.apiHeaders(),
-      body: JSON.stringify(body),
-    });
+    const retryMode = classifyGuangYaRetryMode(path);
+    const response = await this.fetchWithRetry(
+      `${API_HOST}${path}`,
+      {
+        method: "POST",
+        headers: this.apiHeaders(),
+        body: JSON.stringify(body),
+      },
+      retryMode,
+    );
     const json = (await response.json().catch(() => ({}))) as unknown;
     if (envelope) envelope.top = json;
     const numericCode = parseEnvelopeCode(recordValue(json, "code"));
@@ -441,22 +497,45 @@ export class GuangYaClient {
   }
 
   /**
+   * Execute `fetchImpl` with bounded retry on transient transport/connect failures.
+   * Auth and business errors are never caught or retried here.
+   */
+  private async fetchWithRetry(url: string, init: RequestInit, mode: GuangYaRetryMode): Promise<Response> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await this.fetchImpl(url, init);
+      } catch (error) {
+        if (attempt >= this.retryBackoffMs.length || !isRetryableTransportError(error, mode)) {
+          throw error;
+        }
+        const rawDelay = this.retryBackoffMs[attempt] ?? 0;
+        const delayMs = Number.isFinite(rawDelay) ? Math.max(0, rawDelay) : 0;
+        await this.sleep(delayMs);
+      }
+    }
+  }
+
+  /**
    * Exchange the refresh_token for a fresh access (and possibly refresh) token.
    * Updates in-memory tokens and notifies onTokensRefreshed. Throws
    * GuangYaAuthError on failure (refresh token dead).
    */
   private async refreshTokens(): Promise<void> {
-    const response = await this.fetchImpl(`${AUTH_HOST}/v1/auth/token`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
+    const response = await this.fetchWithRetry(
+      `${AUTH_HOST}/v1/auth/token`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          client_id: GUANGYA_CLIENT_ID,
+          grant_type: "refresh_token",
+          refresh_token: this.refreshToken,
+        }),
       },
-      body: JSON.stringify({
-        client_id: GUANGYA_CLIENT_ID,
-        grant_type: "refresh_token",
-        refresh_token: this.refreshToken,
-      }),
-    });
+      "preconnect",
+    );
     const json = (await response.json()) as unknown;
     const accessToken = stringValue(recordValue(json, "access_token"));
     if (!response.ok || !accessToken) {
@@ -623,4 +702,49 @@ function numberValue(value: unknown): number {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function classifyGuangYaRetryMode(path: string): GuangYaRetryMode {
+  return IDEMPOTENT_READ_PATHS.has(path) ? "read" : "preconnect";
+}
+
+function isRetryableTransportError(error: unknown, mode: GuangYaRetryMode): boolean {
+  let matched = false;
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current !== null && current !== undefined && !seen.has(current); depth += 1) {
+    seen.add(current);
+    if (isGuangYaAuthError(current)) {
+      return false;
+    }
+    if (typeof current !== "object") {
+      break;
+    }
+    const record = current as { code?: unknown; name?: unknown; message?: unknown; cause?: unknown };
+    const code = typeof record.code === "string" ? record.code : "";
+    const name = typeof record.name === "string" ? record.name : "";
+    const message = typeof record.message === "string" ? record.message : "";
+    if (
+      message.startsWith("GUANGYA_API_FAILED") ||
+      message.startsWith("GUANGYA_AUTH_FAILED") ||
+      message.startsWith("GUANGYA_REFRESH_FAILED")
+    ) {
+      return false;
+    }
+    if (mode === "preconnect") {
+      if (PRE_CONNECT_CODES.has(code) || PRE_CONNECT_CODES.has(name) || PRE_CONNECT_MSG_RE.test(message)) {
+        matched = true;
+      }
+    } else if (
+      READ_TRANSIENT_CODES.has(code) ||
+      READ_TRANSIENT_NAMES.has(name) ||
+      READ_TRANSIENT_CODES.has(name) ||
+      READ_TRANSIENT_MSG_RE.test(message) ||
+      FETCH_FAILED_MSG_RE.test(message)
+    ) {
+      matched = true;
+    }
+    current = record.cause;
+  }
+  return matched;
 }

@@ -193,13 +193,14 @@ export function buildSandboxToolSet(
       : {
     transferCandidate: {
       description:
-        "Transfer ONE snapshot-bound candidate into staging, then read back the TRUE materialized files. The candidate must come from a snapshot you searched this task. Optional `storageId` selects a specific connected drive when you have multiple drives of the same brand or want a specific magnet-capable drive; omitted = auto-route to the highest-priority compatible drive with enough free space. Refused once coverage is already met.",
+        "Transfer ONE snapshot-bound candidate into staging, then read back the TRUE materialized files. The candidate must come from a snapshot you searched this task. Optional `storageId` selects a specific connected drive when you have multiple drives of the same brand or want a specific magnet-capable drive; omitted = auto-route to the highest-priority compatible drive with enough free space. Optional `fallbackReason` is ONLY for explaining why the #1 priority drive has no covering candidate when falling back to a lower-priority drive. Refused once coverage is already met.",
       inputSchema: z.object({
         snapshotId: z.string(),
         candidateId: z.string(),
         storageId: z.string().optional(),
+        fallbackReason: z.string().optional(),
       }),
-      execute: (args: { snapshotId: string; candidateId: string; storageId?: string }) =>
+      execute: (args: { snapshotId: string; candidateId: string; storageId?: string; fallbackReason?: string }) =>
         asEvidence(() => sandbox.transferCandidate(args)),
     },
       }),
@@ -318,7 +319,7 @@ export function buildSandboxToolSet(
   if (options.subtitle && !recover) {
     tools["viewSubtitleSnapshot"] = {
       description:
-        "View the system's pre-warmed assrt.net subtitle snapshot (活期文档). Read-only, free, repeatable. The system already searched assrt for this title's bare name; this returns the candidate subtitle packages (id + title + language tag, plus community evidence when available: ★vote score / 字幕组 / upload time). THIS TOOL APPEARING IN YOUR TOOLSET means this run needs external Chinese subtitles — read it and pick a package whose language covers your need (简/繁/双语), weighing higher ★ and a known 字幕组 as community-validated quality, then transferSubtitle to land its files.",
+        "View the system's pre-warmed assrt.net subtitle snapshot (活期文档). Read-only, free, repeatable. The system already searched assrt for this title's bare name; this returns the candidate subtitle packages (id + title + language tag, plus community evidence when available: ★vote score / 字幕组 / upload time). You may call this BEFORE choosing a video candidate to verify external Chinese subtitle coverage when considering an English release on a preferred subtitle-capable drive (115 / 光鸭 / 123), and then transferSubtitle to land the matching package(s) after the video lands.",
       inputSchema: z.object({}),
       execute: () => Promise.resolve(sandbox.viewSubtitleSnapshot()),
     };

@@ -31,6 +31,32 @@ interface ProwlarrFact {
 const BTIH_RE = /urn:btih:([0-9a-z]+)/i;
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 
+const VIDEO_MARKER_RE =
+  /\b(?:s\d{1,2}(?:e\d{1,3})?|\d{1,2}x\d{2}|(?:season|series|episode|ep)[\s._-]*\d+|480p|576p|720p|1080[pi]|2160p|4k|uhd|bluray|blu-?ray|bdrip|brrip|web-?dl|webrip|hdtv|dvdrip|hdrip|remux|x264|x265|h\.?264|h\.?265|hevc|av1|aac|dts|ac3|atmos|mkv|mp4)\b|第\s*\d+\s*[季集]/i;
+
+const UNAMBIGUOUS_SOFTWARE_RE =
+  /\b(?:microsoft[\s._-]+office|adobe[\s._-]+(?:photoshop|premiere|illustrator|after[\s._-]+effects|acrobat|lightroom|indesign|audition|creative[\s._-]+cloud)|keygen|activator|pre[\s._-]?activated|pre[\s._-]?cracked|kmspico|windows[\s._-]+(?:7|8(?:\.1)?|10|11|xp|vista|server))\b|\brepack\b.*\bpc\b|\bpc\b.*\brepack\b/i;
+
+const EXPLICIT_CRACK_RE =
+  /(?:^|[\s([._-])(?:\+|(?:with|incl\.?)[\s._-]+)crack(?:ed)?\b|\bcrack[\s._-]*only\b/i;
+
+const SOFTWARE_RELEASE_INDICATOR_RE =
+  /\b(?:v\d+\.\d+|build[\s._-]*\d+|x64|x86|win32|win64|macos|android|apk|portable|multilingual|setup|installer|patch|serial)\b/i;
+
+const CRACK_WORD_RE = /\bcrack(?:ed)?\b/i;
+
+/** Conservative filter for obvious software/crack releases on general indexers (e.g. TPB)
+ *  when no video season/episode/resolution/codec markers are present. */
+export function isNonMediaSoftwareRelease(title: string): boolean {
+  if (!title || VIDEO_MARKER_RE.test(title)) {
+    return false;
+  }
+  if (UNAMBIGUOUS_SOFTWARE_RE.test(title) || EXPLICIT_CRACK_RE.test(title)) {
+    return true;
+  }
+  return CRACK_WORD_RE.test(title) && SOFTWARE_RELEASE_INDICATOR_RE.test(title);
+}
+
 export class ProwlarrResourceProvider implements ResourceProvider {
   private readonly baseURL: string;
   private readonly apiKey: string;
@@ -89,6 +115,9 @@ function collectFacts(releases: unknown[]): ProwlarrFact[] {
     if (!isRecord(release)) continue;
     if (stringValue(release["protocol"]) !== "torrent") continue; // usenet can't 秒传
 
+    const title = stringValue(release["title"]);
+    if (isNonMediaSoftwareRelease(title)) continue;
+
     const downloadUrl = stringValue(release["downloadUrl"]);
     let infoHash = stringValue(release["infoHash"]).toLowerCase();
     let magnet: string;
@@ -107,7 +136,7 @@ function collectFacts(releases: unknown[]): ProwlarrFact[] {
     seen.add(dedupeKey);
 
     facts.push({
-      title: stringValue(release["title"]),
+      title,
       indexer: stringValue(release["indexer"]),
       magnet,
       infoHash,
