@@ -101,14 +101,6 @@ export interface GuangYaStorageExecutorOptions {
   /** Poll caps for an offline task (overridable so tests don't sleep). */
   taskPollMaxPolls?: number;
   taskPollIntervalMs?: number;
-  /** Subtitle-landing poll caps (transferSubtitleUrl), SEPARATE from the video
-   *  task caps above — the #85 lesson, relearned live on 光鸭 2026-07-02: a
-   *  subtitle is ~100KB and lands in seconds or effectively never, so polling it
-   *  on the video window (60×3s=180s) lets a few stuck assrt fetches silently
-   *  burn ~9 minutes inside one transferSubtitle call (搏击俱乐部). Default
-   *  16×3s≈48s, mirroring the 115 subtitle window budget. */
-  subtitleTaskPollMaxPolls?: number;
-  subtitleTaskPollIntervalMs?: number;
 }
 
 interface VideoFact {
@@ -130,8 +122,6 @@ export class GuangYaStorageExecutor implements StorageExecutor {
   private readonly videoExtensions: Set<string>;
   private readonly taskPollMaxPolls: number;
   private readonly taskPollIntervalMs: number;
-  private readonly subtitleTaskPollMaxPolls: number;
-  private readonly subtitleTaskPollIntervalMs: number;
   private nextTransferNumber = 1;
 
   constructor(options: GuangYaStorageExecutorOptions) {
@@ -144,8 +134,6 @@ export class GuangYaStorageExecutor implements StorageExecutor {
     );
     this.taskPollMaxPolls = options.taskPollMaxPolls ?? 60;
     this.taskPollIntervalMs = options.taskPollIntervalMs ?? 3000;
-    this.subtitleTaskPollMaxPolls = options.subtitleTaskPollMaxPolls ?? 16;
-    this.subtitleTaskPollIntervalMs = options.subtitleTaskPollIntervalMs ?? 3000;
   }
 
   async getSpace(): Promise<{ totalBytes: number; usedBytes: number } | null> {
@@ -403,160 +391,6 @@ export class GuangYaStorageExecutor implements StorageExecutor {
     };
     this.nextTransferNumber += 1;
     return attempt;
-  }
-
-  /** Subtitle direct-link landing — the capability gate: this method existing is
-   *  what lights the whole subtitle flow up for 光鸭 (orchestrator probes
-   *  `typeof executor.transferSubtitleUrl === "function"`, zero other wiring).
-   *  Probe-verified live 2026-07-02 (assrt srt → real drive): create_task accepts
-   *  a plain http url directly (no resolve_res needed), RESPECTS newName for url
-   *  tasks (the file lands under exactly that name), and the status-2 task row
-   *  carries the landed fileId. So unlike 115 there is no before/after tree diff
-   *  or basename matching — the task's own fileId IS the materialized file. We
-   *  still confirm that fileId is really present in the target directory before
-   *  reporting success (never trust a task row over the directory itself).
-   *  光鸭 has no task-cancel endpoint in our client, so a timed-out task is
-   *  reported as a soft no_target_change (failed is reserved for hard provider
-   *  errors) and may still land late — the same soft late-landing semantics 115
-   *  accepts when its unambiguous-cancel guard skips. */
-  async transferSubtitleUrl(input: {
-    url: string;
-    filename: string;
-    directoryId: string;
-    workflowRunId: string;
-  }): Promise<TransferAttempt> {
-    const [attempt] = await this.transferSubtitleUrls({
-      files: [{ url: input.url, filename: input.filename }],
-      directoryId: input.directoryId,
-      workflowRunId: input.workflowRunId,
-    });
-    return attempt!;
-  }
-
-  /** Batch subtitle direct-link landing — submits every http url via create_task,
-   *  polls all pending tasks together via list_task, and confirms landings with
-   *  a single listFiles call on the target directory. */
-  async transferSubtitleUrls(input: {
-    files: Array<{ url: string; filename: string }>;
-    directoryId: string;
-    workflowRunId: string;
-  }): Promise<TransferAttempt[]> {
-    if (input.files.length === 0) {
-      return [];
-    }
-    const firstNumber = this.nextTransferNumber;
-    this.nextTransferNumber += input.files.length;
-    const attempts: TransferAttempt[] = input.files.map((file, index) => ({
-      id: `${input.workflowRunId}_subtitle_${firstNumber + index}`,
-      workflowRunId: input.workflowRunId,
-      candidateId: `subtitle:${file.filename}`,
-      status: "failed",
-      providerMessage: "",
-      materializedFileIds: [],
-    }));
-
-    const validIndices: number[] = [];
-    input.files.forEach((file, index) => {
-      if (/[\\/]/.test(file.filename)) {
-        attempts[index]!.candidateId = `subtitle:invalid_name_${firstNumber + index}`;
-        attempts[index]!.providerMessage =
-          "SUBTITLE_INVALID_FILENAME: filename must be a bare name without path separators (路径分隔符)";
-        return;
-      }
-      validIndices.push(index);
-    });
-    if (validIndices.length === 0) {
-      return attempts;
-    }
-
-    const safe = this.assertWithinWriteScope(input.directoryId, "transfer subtitle");
-    const pending = new Map<number, string>();
-    for (const index of validIndices) {
-      const file = input.files[index]!;
-      try {
-        const taskId = await this.client.createTask({
-          url: file.url,
-          parentId: safe,
-          newName: file.filename,
-        });
-        pending.set(index, taskId);
-        attempts[index]!.status = "no_target_change";
-        attempts[index]!.providerMessage = "SUBTITLE_NOT_LANDED: 离线任务在轮询窗口内未落盘(任务可能迟到,不等)";
-      } catch (error) {
-        if (isGuangYaAuthError(error)) {
-          throw error;
-        }
-        attempts[index]!.status = "failed";
-        attempts[index]!.providerMessage = error instanceof Error ? error.message : String(error);
-      }
-    }
-
-    const landedByIndex = new Map<number, string>();
-    for (let poll = 0; poll < this.subtitleTaskPollMaxPolls && pending.size > 0; poll += 1) {
-      if (poll > 0 && this.subtitleTaskPollIntervalMs > 0) {
-        await new Promise((r) => setTimeout(r, this.subtitleTaskPollIntervalMs));
-      }
-      let tasks: GuangYaTaskStatus[];
-      try {
-        tasks = await this.client.listTask([...pending.values()]);
-      } catch (error) {
-        if (isGuangYaAuthError(error)) {
-          throw error;
-        }
-        const message = error instanceof Error ? error.message : String(error);
-        for (const index of pending.keys()) {
-          attempts[index]!.status = "failed";
-          attempts[index]!.providerMessage = message;
-        }
-        pending.clear();
-        break;
-      }
-      const byTaskId = new Map(tasks.map((t) => [t.taskId, t]));
-      for (const [index, taskId] of [...pending.entries()]) {
-        const t = byTaskId.get(taskId);
-        if (!t) {
-          pending.delete(index);
-          continue;
-        }
-        if (t.fileId !== "" && t.fileId !== "0") {
-          landedByIndex.set(index, t.fileId);
-          pending.delete(index);
-          continue;
-        }
-        if (t.status >= 2) {
-          pending.delete(index);
-        }
-      }
-    }
-
-    if (landedByIndex.size > 0) {
-      let presentIds: Set<string>;
-      try {
-        presentIds = new Set((await this.client.listFiles(safe)).map((item) => idOf(item)));
-      } catch (error) {
-        if (isGuangYaAuthError(error)) {
-          throw error;
-        }
-        const message = error instanceof Error ? error.message : String(error);
-        for (const index of landedByIndex.keys()) {
-          attempts[index]!.status = "failed";
-          attempts[index]!.providerMessage = message;
-        }
-        return attempts;
-      }
-      for (const [index, landedFileId] of landedByIndex) {
-        if (presentIds.has(landedFileId)) {
-          attempts[index]!.status = "succeeded";
-          attempts[index]!.providerMessage = "";
-          attempts[index]!.materializedFileIds = [landedFileId];
-        } else {
-          attempts[index]!.status = "no_target_change";
-          attempts[index]!.providerMessage = "SUBTITLE_NOT_LANDED: 任务报告完成但 fileId 不在目标目录";
-        }
-      }
-    }
-
-    return attempts;
   }
 
   async flattenDirectory(directoryId: string): Promise<{ moved: string[]; removed: string[] }> {

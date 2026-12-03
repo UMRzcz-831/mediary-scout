@@ -27,8 +27,10 @@ import {
 } from "../../../components/title-action-buttons";
 import { UntrackButton } from "../../../components/untrack-button";
 import { AgentMemoryNotes } from "../../../components/agent-memory-panel";
+import { LocalSubtitlesPanel } from "../../../components/local-subtitles-panel";
 import { UserMessageThread } from "../../../components/user-message-thread";
 import { isDemoMode } from "../../../lib/demo-mode";
+import { tmdbImageUrl } from "../../../lib/tmdb-image-url";
 import type { DemoAcquisitionEntry } from "../../../lib/demo-session";
 import {
   getDetailView,
@@ -218,6 +220,8 @@ function TvHub({
   const libraryEpisodes = view.seasons
     .filter((season) => season.tracked)
     .flatMap((season) => season.episodes.filter((episode) => episode.obtained).map((episode) => episode.episodeCode));
+  const tvBackdropSrc = tmdbImageUrl(view.backdropPath, "w1280");
+  const tvPosterSrc = tmdbImageUrl(view.posterPath, "w342");
   return (
     <AcquisitionLockProvider>
     <SwapKeepProvider key={`tv:${view.tmdbId}:${storageId ?? ""}`}>
@@ -225,20 +229,20 @@ function TvHub({
     <section className="title-hub title-hub-immersive">
       {/* Backdrop clipped to hub-hero only — seasons stay on plain page bg. */}
       <div className="hub-hero">
-        {view.backdropPath ? (
+        {tvBackdropSrc ? (
           <div
             className="hub-backdrop"
-            style={{ backgroundImage: `url(https://image.tmdb.org/t/p/w1280${view.backdropPath})` }}
+            style={{ backgroundImage: `url(${tvBackdropSrc})` }}
             aria-hidden
           />
         ) : null}
         <BackLink label={backLabel} fallbackHref={backHref} />
       <header className="hub-header">
         <div className="hub-poster">
-          {view.posterPath ? (
+          {tvPosterSrc ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img
-              src={`https://image.tmdb.org/t/p/w342${view.posterPath}`}
+              src={tvPosterSrc}
               alt={`${view.title} 海报`}
             />
           ) : (
@@ -311,6 +315,17 @@ function TvHub({
         </ul>
       </section>
       {view.aggregate !== "untracked" ? (
+        <TitleSubtitlesSection
+          tmdbId={view.tmdbId}
+          mediaType={view.mediaType ?? "tv"}
+          titleName={view.title}
+          seasons={view.seasons.filter((s) => s.tracked).map((s) => s.seasonNumber)}
+          episodes={view.seasons
+            .filter((s) => s.tracked)
+            .flatMap((s) => s.episodes.map((ep) => ep.episodeCode))}
+        />
+      ) : null}
+      {view.aggregate !== "untracked" ? (
         <TitleMessageSection
           tmdbId={view.tmdbId}
           mediaType="tv"
@@ -379,6 +394,8 @@ function MovieHub({
   }
   chips.push({ label: "类型", value: "电影" });
 
+  const movieBackdropSrc = tmdbImageUrl(view.backdropPath, "w1280");
+  const moviePosterSrc = tmdbImageUrl(view.posterPath, "w342");
   return (
     <AcquisitionLockProvider>
     <SwapKeepProvider key={`movie:${view.tmdbId}:${storageId ?? ""}`}>
@@ -386,19 +403,19 @@ function MovieHub({
       <section className="title-hub title-hub-immersive">
         {/* Backdrop lives inside hub-hero only — must NOT cover synopsis body. */}
         <div className="hub-hero">
-          {view.backdropPath ? (
+          {movieBackdropSrc ? (
             <div
               className="hub-backdrop"
-              style={{ backgroundImage: `url(https://image.tmdb.org/t/p/w1280${view.backdropPath})` }}
+              style={{ backgroundImage: `url(${movieBackdropSrc})` }}
               aria-hidden
             />
           ) : null}
           <BackLink label={backLabel} fallbackHref={backHref} />
           <header className="hub-header">
             <div className="hub-poster">
-              {view.posterPath ? (
+              {moviePosterSrc ? (
                 // eslint-disable-next-line @next/next/no-img-element
-                <img src={`https://image.tmdb.org/t/p/w342${view.posterPath}`} alt={`${view.title} 海报`} />
+                <img src={moviePosterSrc} alt={`${view.title} 海报`} />
               ) : (
                 <span className="poster-fallback">{view.title.slice(0, 4)}</span>
               )}
@@ -470,6 +487,15 @@ function MovieHub({
             </div>
           ) : null}
         </div>
+        {view.state !== "untracked" ? (
+          <TitleSubtitlesSection
+            tmdbId={view.tmdbId}
+            mediaType="movie"
+            titleName={view.title}
+            seasons={[]}
+            episodes={[]}
+          />
+        ) : null}
         {view.state !== "untracked" ? (
           <TitleMessageSection tmdbId={view.tmdbId} mediaType="movie" storageId={storageId} hasFile={view.obtained} episodes={[]} />
         ) : null}
@@ -801,5 +827,49 @@ async function TitleMemorySection({ mediaType, tmdbId }: { mediaType: "movie" | 
         now={new Date().toISOString()}
       />
     </div>
+  );
+}
+
+/** Local persistent-volume external subtitles panel (shared across all 6 drives). */
+async function TitleSubtitlesSection({
+  tmdbId,
+  mediaType,
+  titleName,
+  seasons,
+  episodes,
+}: {
+  tmdbId: number;
+  mediaType: "movie" | "tv" | "anime";
+  titleName: string;
+  seasons: number[];
+  episodes: string[];
+}) {
+  if (isDemoMode()) return null;
+  const {
+    getAccountScopedSettings,
+    getAssrtToken,
+    getCurrentAccountId,
+    getWorkflowRepository,
+  } = await import("../../../lib/workflow-runtime");
+  const { serializeLocalSubtitle } = await import("../../../lib/subtitle-api-auth");
+  const accountId = await getCurrentAccountId();
+  if (!accountId || accountId === "acct_unauthenticated") return null;
+  const repository = getWorkflowRepository();
+  const [rows, assrtToken] = await Promise.all([
+    repository.listLocalSubtitles
+      ? repository.listLocalSubtitles({ accountId, tmdbId, mediaType }).catch(() => [])
+      : Promise.resolve([]),
+    getAssrtToken(getAccountScopedSettings(accountId)).catch(() => undefined),
+  ]);
+  return (
+    <LocalSubtitlesPanel
+      tmdbId={tmdbId}
+      mediaType={mediaType}
+      titleName={titleName}
+      initialSubtitles={rows.map(serializeLocalSubtitle)}
+      hasAssrtToken={Boolean(assrtToken)}
+      seasons={seasons}
+      episodes={episodes}
+    />
   );
 }

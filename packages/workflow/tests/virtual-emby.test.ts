@@ -4,6 +4,7 @@ import {
   DriveFileNotFoundError,
   EMBY_LIBRARY_IDS,
   InMemoryWorkflowRepository,
+  VirtualEmbyCatalogCache,
   buildEmbyItemId,
   createEpisodeStates,
   createVirtualEmbyPlaybackToken,
@@ -16,6 +17,7 @@ import {
   setVirtualEmbyEnabled,
   type MediaTitle,
   type TrackedSeason,
+  type VirtualEmbyContext,
 } from "../src/index.js";
 
 async function seedCatalog(repo: InMemoryWorkflowRepository) {
@@ -240,7 +242,7 @@ function makeReq(
 }
 
 function statusOf(res: Awaited<ReturnType<typeof handleVirtualEmbyRequest>>): number {
-  return res.kind === "proxy" || res.kind === "subtitle-proxy" ? 200 : res.status;
+  return res.kind === "proxy" || res.kind === "subtitle-proxy" || res.kind === "local-subtitle" ? 200 : res.status;
 }
 
 describe("Virtual Emby Server", () => {
@@ -879,5 +881,588 @@ describe("Virtual Emby Server", () => {
       ctx,
     );
     expect(statusOf(tamperedTag)).toBe(404);
+  });
+
+  it("merges local persistent-volume subtitles across all drives and serves local tracks with 0 cloud drive API calls", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    await repo.upsertLocalSubtitle({
+      id: "lsub_111122223333444455556666",
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 550,
+      mediaType: "movie",
+      seasonNumber: 0,
+      episodeCode: "MOVIE",
+      fileName: "Fight.Club.1999.chs&eng.ass",
+      storageKey: "acct/movie_550/movie/lsub_111122223333444455556666.ass",
+      ext: "ass",
+      codec: "ass",
+      language: "chi",
+      title: "简英双语",
+      isForced: false,
+      isHearingImpaired: false,
+      sizeBytes: 42000,
+      sha256: "deadbeef",
+      source: "assrt",
+      sourceRef: "assrt:123",
+      createdAt: "2026-11-29T00:00:00.000Z",
+    });
+
+    let treeCalls = 0;
+    const ctx: VirtualEmbyContext = {
+      repository: repo,
+      resolveDownloadLink: async () => ({
+        url: "https://cdn.example/video.mkv",
+        headers: {},
+        supportsRedirect: true,
+        expiresAtMs: Date.now() + 60_000,
+      }),
+      listDirectoryTree: async () => {
+        treeCalls += 1;
+        return [];
+      },
+    };
+
+    // 1. PlaybackInfo exposes the local subtitle on BOTH 115 AND Quark media sources even with empty drive tree.
+    const pb = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(pb)).toBe(200);
+    let deliveryUrl = "";
+    const quarkMsId = encodeEmbyMediaSourceId("cs_quark", "f_qk_fc");
+    if (pb.kind === "json") {
+      const sources = (pb.body as { MediaSources: Array<{ Id: string; MediaStreams: Array<{ Index: number; DeliveryUrl: string; DisplayTitle: string; IsDefault: boolean }> }> }).MediaSources;
+      expect(sources.length).toBeGreaterThanOrEqual(2);
+      for (const ms of sources) {
+        expect(ms.MediaStreams).toHaveLength(1);
+        expect(ms.MediaStreams[0]!.DisplayTitle).toBe("简英双语 (ASS)");
+        expect(ms.MediaStreams[0]!.IsDefault).toBe(true);
+        expect(ms.MediaStreams[0]!.DeliveryUrl).toContain("subFileId=local%3Alsub_111122223333444455556666");
+      }
+      deliveryUrl = sources[0]!.MediaStreams[0]!.DeliveryUrl;
+      expect(sources.some((s) => s.Id === encodeEmbyMediaSourceId("cs_115", "f_115_fc"))).toBe(true);
+      expect(sources.some((s) => s.Id === quarkMsId)).toBe(true);
+    }
+
+    // 2. Fast-path local subtitle delivery makes ZERO drive listTree calls!
+    treeCalls = 0;
+    const parsedUrl = new URL(deliveryUrl, "http://localhost");
+    const subRes = await handleVirtualEmbyRequest(
+      makeReq("GET", parsedUrl.pathname.replace(/^\/emby/, ""), {
+        query: Object.fromEntries(parsedUrl.searchParams.entries()),
+      }),
+      ctx,
+    );
+    expect(subRes.kind).toBe("local-subtitle");
+    expect(treeCalls).toBe(0);
+    if (subRes.kind === "local-subtitle") {
+      expect(subRes.subtitle.id).toBe("lsub_111122223333444455556666");
+      expect(subRes.contentType).toContain("text/x-ssa");
+    }
+
+    // 3. Mismatched format returns 406; cross-item subFileId returns 404.
+    const badFmt = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/mov_550/${encodeURIComponent(quarkMsId)}/Subtitles/1/0/Stream.srt`, {
+        token: ownerToken,
+        query: { subFileId: "local:lsub_111122223333444455556666" },
+      }),
+      ctx,
+    );
+    expect(statusOf(badFmt)).toBe(406);
+
+    const crossItem = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/ep_tv_1399_1_1/${encodeURIComponent(encodeEmbyMediaSourceId("cs_115", "f_S01E01"))}/Subtitles/1/0/Stream.ass`, {
+        token: ownerToken,
+        query: { subFileId: "local:lsub_111122223333444455556666" },
+      }),
+      ctx,
+    );
+    expect(statusOf(crossItem)).toBe(404);
+
+    // 4. Index-only request (without subFileId) still resolves the local subtitle cleanly.
+    const indexOnly = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/mov_550/${encodeURIComponent(quarkMsId)}/Subtitles/1/0/Stream.ass`, {
+        token: ownerToken,
+      }),
+      ctx,
+    );
+    expect(indexOnly.kind).toBe("local-subtitle");
+
+    // 5. Out-of-range subtitleIndex on local subFileId fast-path returns 404.
+    const outOfRange = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/mov_550/${encodeURIComponent(quarkMsId)}/Subtitles/25/0/Stream.ass`, {
+        token: ownerToken,
+        query: { subFileId: "local:lsub_111122223333444455556666" },
+      }),
+      ctx,
+    );
+    expect(statusOf(outOfRange)).toBe(404);
+
+    // 6. Drive listing failure on index-only request returns 502 (never silently shifts indexes).
+    const pan115MsId = encodeEmbyMediaSourceId("cs_115", "f_115_fc");
+    const brokenDriveCtx: VirtualEmbyContext = {
+      ...ctx,
+      listDirectoryTree: async () => {
+        throw new Error("drive temporary error");
+      },
+    };
+    const indexWhileDriveDown = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/mov_550/${encodeURIComponent(pan115MsId)}/Subtitles/1/0/Stream.ass`, {
+        token: ownerToken,
+      }),
+      brokenDriveCtx,
+    );
+    expect(statusOf(indexWhileDriveDown)).toBe(502);
+
+    // 7. DB failure on listLocalSubtitles returns 503 on subtitle stream (never shifts indexes),
+    // while PlaybackInfo gracefully falls back to drive tracks.
+    const failingRepo = Object.create(repo) as InMemoryWorkflowRepository;
+    failingRepo.listLocalSubtitles = async () => {
+      throw new Error("db unreachable");
+    };
+    const brokenDbCtx: VirtualEmbyContext = {
+      ...ctx,
+      repository: failingRepo,
+    };
+    const streamWhileDbDown = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Videos/mov_550/${encodeURIComponent(quarkMsId)}/Subtitles/1/0/Stream.ass`, {
+        token: ownerToken,
+        query: { subFileId: "local:lsub_111122223333444455556666" },
+      }),
+      brokenDbCtx,
+    );
+    expect(statusOf(streamWhileDbDown)).toBe(503);
+    const pbWhileDbDown = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      brokenDbCtx,
+    );
+    expect(statusOf(pbWhileDbDown)).toBe(200);
+  });
+
+  it("exposes cinema-grade TMDB metadata, pre-play duration/bitrate, per-episode stills, season posters, and HMAC-signed person portraits with zero live TMDB calls on library browse", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+
+    const warmCalls: Array<{ tmdbKind: string; tmdbId: number; seasonNumber: number }> = [];
+    const ctx: VirtualEmbyContext = {
+      repository: repo,
+      tmdbImageBaseUrl: "https://tmdb-proxy.mediaryscout.app/img/t/p",
+      resolveDownloadLink: async () => ({
+        url: "https://cdn.example/video.mkv",
+        headers: {},
+        supportsRedirect: true,
+        expiresAtMs: Date.now() + 60_000,
+      }),
+      ensureTmdbEnrichment: async (targets) => {
+        for (const t of targets) {
+          warmCalls.push(t);
+          if (t.tmdbKind === "movie" && t.tmdbId === 550 && t.seasonNumber === 0) {
+            await repo.upsertTmdbEnrichment({
+              tmdbKind: "movie",
+              tmdbId: 550,
+              seasonNumber: 0,
+              titleData: {
+                tagline: "搏击俱乐部的第一条规则",
+                voteAverage: 8.4,
+                runtimeMinutes: 139,
+                genres: ["剧情", "惊悚"],
+                studios: ["Fox 2000 Pictures"],
+                people: [
+                  { id: 7467, name: "大卫·芬奇", role: "导演", type: "Director", profilePath: "/fincher.jpg" },
+                  { id: 819, name: "爱德华·诺顿", role: "Narrator", type: "Actor", profilePath: "/norton.jpg" },
+                ],
+              },
+              fetchedAt: new Date().toISOString(),
+            });
+          } else if (t.tmdbKind === "tv" && t.tmdbId === 1399 && t.seasonNumber === 0) {
+            await repo.upsertTmdbEnrichment({
+              tmdbKind: "tv",
+              tmdbId: 1399,
+              seasonNumber: 0,
+              titleData: {
+                voteAverage: 8.5,
+                runtimeMinutes: 55,
+                status: "Ended",
+                releaseDate: "2011-04-17",
+                genres: ["奇幻", "剧情"],
+                studios: ["HBO"],
+                people: [
+                  { id: 22970, name: "彼得·丁拉基", role: "Tyrion Lannister", type: "Actor", profilePath: "/tyrion.jpg" },
+                ],
+              },
+              fetchedAt: new Date().toISOString(),
+            });
+          } else if (t.tmdbKind === "tv" && t.tmdbId === 1399 && t.seasonNumber === 1) {
+            await repo.upsertTmdbEnrichment({
+              tmdbKind: "tv",
+              tmdbId: 1399,
+              seasonNumber: 1,
+              seasonData: {
+                seasonNumber: 1,
+                name: "权力的游戏 第一季",
+                overview: "凛冬将至。",
+                airDate: "2011-04-17",
+                posterPath: "/got-s1-poster.jpg",
+                episodes: [
+                  {
+                    episodeNumber: 1,
+                    name: "凛冬将至",
+                    overview: "北境之王迎接国王到访。",
+                    airDate: "2011-04-17",
+                    runtimeMinutes: 62,
+                    stillPath: "/got-s1e1-still.jpg",
+                    voteAverage: 8.1,
+                  },
+                ],
+              },
+              fetchedAt: new Date().toISOString(),
+            });
+          }
+        }
+      },
+    };
+
+    // 1. Library browse, series folder listing, and unknown season ParentId NEVER trigger live TMDB calls!
+    const browseRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", { token: ownerToken, query: { ParentId: "lib_movies" } }),
+      ctx,
+    );
+    expect(statusOf(browseRes)).toBe(200);
+    const seriesFolderRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", { token: ownerToken, query: { ParentId: "tv_1399" } }),
+      ctx,
+    );
+    expect(statusOf(seriesFolderRes)).toBe(200);
+    const unknownSeasonRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", { token: ownerToken, query: { ParentId: "sea_tv_999999_1" } }),
+      ctx,
+    );
+    expect(statusOf(unknownSeasonRes)).toBe(200);
+    expect(warmCalls).toHaveLength(0);
+
+    // 2. Opening a single Movie warms once and immediately returns rich cinema metadata + pre-play duration/bitrate!
+    const movRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/mov_550", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(movRes)).toBe(200);
+    expect(warmCalls).toHaveLength(1);
+    let personImageTag = "";
+    if (movRes.kind === "json") {
+      const m = movRes.body as Record<string, unknown>;
+      expect(m["CommunityRating"]).toBe(8.4);
+      expect(m["Genres"]).toEqual(["剧情", "惊悚"]);
+      expect(m["Taglines"]).toEqual(["搏击俱乐部的第一条规则"]);
+      expect((m["Studios"] as Array<{ Name: string }>).map((s) => s.Name)).toEqual(["Fox 2000 Pictures"]);
+      expect(m["RunTimeTicks"]).toBe(139 * 60 * 10_000_000);
+      const sources = m["MediaSources"] as Array<Record<string, unknown>>;
+      expect(sources[0]?.["RunTimeTicks"]).toBe(139 * 60 * 10_000_000);
+      expect(sources[0]?.["Bitrate"]).toBe(Math.round((12_000_000_000 * 8) / (139 * 60)));
+      const people = m["People"] as Array<{ Id: string; Name: string; Type: string; PrimaryImageTag?: string }>;
+      expect(people[0]?.Id).toBe("person_7467");
+      expect(people[1]?.Name).toBe("爱德华·诺顿");
+      personImageTag = people[1]?.PrimaryImageTag ?? "";
+      expect(personImageTag).toMatch(/^[A-Za-z0-9_-]+\.[0-9a-f]{16}$/);
+    }
+
+    // 3. Person portrait redirect works ONLY with a valid HMAC tag bound to that personId.
+    const personImg = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/person_819/Images/Primary", { query: { tag: personImageTag } }),
+      ctx,
+    );
+    expect(personImg.kind).toBe("redirect");
+    if (personImg.kind === "redirect") {
+      expect(personImg.location).toBe("https://tmdb-proxy.mediaryscout.app/img/t/p/w342/norton.jpg");
+    }
+    const wrongPersonImg = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/person_7467/Images/Primary", { query: { tag: personImageTag } }),
+      ctx,
+    );
+    expect(statusOf(wrongPersonImg)).toBe(404);
+    const untaggedPersonImg = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/person_819/Images/Primary"),
+      ctx,
+    );
+    expect(statusOf(untaggedPersonImg)).toBe(404);
+
+    // 4. Opening Series + Seasons + Episodes returns Status, Season poster/overview, and Episode title/overview/still!
+    const seriesRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/tv_1399", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(seriesRes)).toBe(200);
+    if (seriesRes.kind === "json") {
+      const s = seriesRes.body as Record<string, unknown>;
+      expect(s["Status"]).toBe("Ended");
+      expect(s["CommunityRating"]).toBe(8.5);
+      expect((s["Studios"] as Array<{ Name: string }>).map((st) => st.Name)).toEqual(["HBO"]);
+    }
+
+    const epsRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Shows/tv_1399/Episodes", { token: ownerToken, query: { Season: "1" } }),
+      ctx,
+    );
+    expect(statusOf(epsRes)).toBe(200);
+    if (epsRes.kind === "json") {
+      const items = (epsRes.body as { Items: Array<Record<string, unknown>> }).Items;
+      expect(items[0]?.["Name"]).toBe("凛冬将至");
+      expect(items[0]?.["Overview"]).toBe("北境之王迎接国王到访。");
+      expect(items[0]?.["CommunityRating"]).toBe(8.1);
+      expect(items[0]?.["RunTimeTicks"]).toBe(62 * 60 * 10_000_000);
+    }
+
+    // 5. Season poster redirects to w500 and episode Primary redirects to w1280 still_path!
+    const seasonPoster = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/sea_tv_1399_1/Images/Primary"),
+      ctx,
+    );
+    expect(seasonPoster.kind).toBe("redirect");
+    if (seasonPoster.kind === "redirect") {
+      expect(seasonPoster.location).toBe("https://tmdb-proxy.mediaryscout.app/img/t/p/w500/got-s1-poster.jpg");
+    }
+
+    const epStill = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/ep_tv_1399_1_1/Images/Primary"),
+      ctx,
+    );
+    expect(epStill.kind).toBe("redirect");
+    if (epStill.kind === "redirect") {
+      expect(epStill.location).toBe("https://tmdb-proxy.mediaryscout.app/img/t/p/w1280/got-s1e1-still.jpg");
+    }
+
+    // 6. Untracked TMDB ID cannot leak cached images (returns 404).
+    const untrackedStill = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/ep_tv_888888_1_1/Images/Primary"),
+      ctx,
+    );
+    expect(statusOf(untrackedStill)).toBe(404);
+  });
+
+  it("supports root-level Emby/网易爆米花 compatibility endpoints, dual auth headers, Filters/Filters2, and facet filtering", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    await repo.upsertTmdbEnrichment({
+      tmdbKind: "movie",
+      tmdbId: 550,
+      seasonNumber: 0,
+      titleData: {
+        tagline: "Rule #1",
+        voteAverage: 8.4,
+        runtimeMinutes: 139,
+        genres: ["剧情", "惊悚"],
+        studios: ["Fox 2000 Pictures"],
+        people: [{ id: 819, name: "爱德华·诺顿", role: "Narrator", type: "Actor", profilePath: "/n.jpg" }],
+      },
+      fetchedAt: new Date().toISOString(),
+    });
+    const ctx: VirtualEmbyContext = {
+      repository: repo,
+      resolveDownloadLink: vi.fn(),
+      allowProxyStreams: false,
+    };
+
+    // 1. System/Info/Public reports root origin (no /emby suffix) and mediabrowser prefix normalizes cleanly
+    const pub = await handleVirtualEmbyRequest(makeReq("GET", "/mediabrowser/System/Info/Public"), ctx);
+    expect(statusOf(pub)).toBe(200);
+    if (pub.kind === "json") {
+      const body = pub.body as Record<string, unknown>;
+      expect(body["LocalAddress"]).toBe("http://192.168.1.10:3000");
+      expect(body["WanAddress"]).toBe("http://192.168.1.10:3000");
+      expect(body["LocalAddresses"]).toEqual(["http://192.168.1.10:3000"]);
+    }
+
+    // 2. Branding/Configuration is public; AuthenticateByName accepts trimmed token and populates SessionInfo
+    const branding = await handleVirtualEmbyRequest(makeReq("GET", "/Branding/Configuration"), ctx);
+    expect(statusOf(branding)).toBe(200);
+    const authRes = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Users/AuthenticateByName", {
+        authHeader: 'MediaBrowser Client="Filmly", Device="Android", DeviceId="dev1", Version="2.3.0"',
+        body: { Username: "owner", Pw: `  ${ownerToken}  ` },
+      }),
+      ctx,
+    );
+    expect(statusOf(authRes)).toBe(200);
+    if (authRes.kind === "json") {
+      const session = (authRes.body as { SessionInfo: Record<string, unknown> }).SessionInfo;
+      expect(session["Client"]).toBe("Filmly");
+      expect(session["ApplicationVersion"]).toBe("2.3.0");
+      expect(session["PlayState"]).toBeTruthy();
+    }
+
+    // 3. When X-Emby-Authorization omits Token, extractEmbyToken falls through to Authorization header
+    const dualHeaders = new Headers({
+      "X-Emby-Authorization": 'MediaBrowser Client="Filmly", Device="Android", DeviceId="dev1"',
+      Authorization: `Emby Token="${ownerToken}"`,
+    });
+    const endpointRes = await handleVirtualEmbyRequest(
+      {
+        method: "GET",
+        pathSegments: ["System", "Endpoint"],
+        query: new URLSearchParams(),
+        headers: dualHeaders,
+        origin: "https://dirtyfancy.mediaryconnect.app",
+      },
+      ctx,
+    );
+    expect(statusOf(endpointRes)).toBe(200);
+    if (endpointRes.kind === "json") {
+      expect(endpointRes.body).toEqual({ IsLocal: false, IsInNetwork: false });
+    }
+
+    // 4. Users list returns ONLY the authenticated user; DisplayPreferences POST & Playing/Ping return 204
+    const usersRes = await handleVirtualEmbyRequest(makeReq("GET", "/Users", { token: ownerToken }), ctx);
+    expect(statusOf(usersRes)).toBe(200);
+    if (usersRes.kind === "json") {
+      const users = usersRes.body as Array<{ Name: string }>;
+      expect(users).toHaveLength(1);
+      expect(users[0]?.Name).toBe("owner");
+    }
+    expect(
+      statusOf(
+        await handleVirtualEmbyRequest(makeReq("POST", "/DisplayPreferences/usersettings", { token: ownerToken }), ctx),
+      ),
+    ).toBe(204);
+    expect(
+      statusOf(
+        await handleVirtualEmbyRequest(makeReq("POST", "/Sessions/Playing/Ping", { token: ownerToken }), ctx),
+      ),
+    ).toBe(204);
+
+    // 5. User-scoped PlaybackInfo + detail-screen probe routes all return valid 200 payloads
+    const userPb = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Users/u1/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(userPb)).toBe(200);
+    for (const probePath of [
+      "/Items/mov_550/ThemeMedia",
+      "/Users/u1/Items/mov_550/ThemeMedia",
+      "/Users/u1/Items/mov_550/Similar",
+      "/Items/mov_550/Intros",
+      "/Users/u1/Items/mov_550/LocalTrailers",
+      "/Items/mov_550/SpecialFeatures",
+      "/Items/mov_550/Ancestors",
+      "/Movies/mov_550/Similar",
+      "/Movies/Recommendations",
+      "/Shows/Upcoming",
+    ]) {
+      const r = await handleVirtualEmbyRequest(makeReq("GET", probePath, { token: ownerToken }), ctx);
+      expect(statusOf(r), probePath).toBe(200);
+    }
+
+    // 6. Items/Filters & Items/Filters2 return catalog facets; Items honors Genres/Years/PersonIds
+    const filters1 = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/Filters", { token: ownerToken, query: { ParentId: "lib_movies" } }),
+      ctx,
+    );
+    expect(statusOf(filters1)).toBe(200);
+    if (filters1.kind === "json") {
+      const b = filters1.body as { Genres: string[]; Years: number[] };
+      expect(b.Genres).toEqual(["惊悚", "剧情"]);
+      expect(b.Years).toEqual([1999]);
+    }
+    // Item-scoped ParentId resolves to that item's facets; unknown ParentId returns empty facets.
+    const filtersMovie = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/Filters", { token: ownerToken, query: { ParentId: "mov_550" } }),
+      ctx,
+    );
+    expect(statusOf(filtersMovie)).toBe(200);
+    if (filtersMovie.kind === "json") {
+      expect((filtersMovie.body as { Genres: string[] }).Genres).toEqual(["惊悚", "剧情"]);
+    }
+    const filtersUnknown = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/Filters", { token: ownerToken, query: { ParentId: "unknown_parent" } }),
+      ctx,
+    );
+    expect(statusOf(filtersUnknown)).toBe(200);
+    if (filtersUnknown.kind === "json") {
+      expect((filtersUnknown.body as { Genres: string[]; Years: number[] }).Genres).toEqual([]);
+      expect((filtersUnknown.body as { Genres: string[]; Years: number[] }).Years).toEqual([]);
+    }
+    const filters2 = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/Filters2", { token: ownerToken, query: { ParentId: "lib_movies" } }),
+      ctx,
+    );
+    expect(statusOf(filters2)).toBe(200);
+    let genreId = "";
+    if (filters2.kind === "json") {
+      const b = filters2.body as { Genres: Array<{ Name: string; Id: string }> };
+      genreId = b.Genres.find((g) => g.Name === "剧情")?.Id ?? "";
+      expect(genreId).toMatch(/^genre_/);
+    }
+    const byGenre = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Items", {
+        token: ownerToken,
+        query: { ParentId: "lib_movies", GenreIds: genreId, Years: "1999", PersonIds: "person_819" },
+      }),
+      ctx,
+    );
+    expect(statusOf(byGenre)).toBe(200);
+    if (byGenre.kind === "json") {
+      expect((byGenre.body as { Items: Array<{ Id: string }> }).Items.map((i) => i.Id)).toEqual(["mov_550"]);
+    }
+    const missYear = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Items", {
+        token: ownerToken,
+        query: { ParentId: "lib_movies", Years: "2025" },
+      }),
+      ctx,
+    );
+    if (missYear.kind === "json") {
+      expect((missYear.body as { Items: unknown[] }).Items).toHaveLength(0);
+    }
+  });
+
+  it("coalesces concurrent catalog loads via VirtualEmbyCatalogCache, invalidates on writes, uses cacheOnly on detail GET, and tags tmdbImage refs", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    const catalogCache = new VirtualEmbyCatalogCache({ ttlMs: 8_000 });
+    const listSpy = vi.spyOn(repo, "listTrackedSeasonStates");
+    const listDirCalls: Array<{ cacheOnly?: boolean }> = [];
+    const ctx: VirtualEmbyContext = {
+      repository: repo,
+      resolveDownloadLink: vi.fn(),
+      catalogCache,
+      listDirectoryTree: async (input) => {
+        listDirCalls.push({ ...(input.cacheOnly !== undefined ? { cacheOnly: input.cacheOnly } : {}) });
+        return null;
+      },
+    };
+
+    // 1. Burst of concurrent sync calls coalesces into ONE DB catalog load.
+    await Promise.all([
+      handleVirtualEmbyRequest(makeReq("GET", "/Users/u1/Views", { token: ownerToken }), ctx),
+      handleVirtualEmbyRequest(makeReq("GET", "/Users/u1/Items/Latest", { token: ownerToken }), ctx),
+      handleVirtualEmbyRequest(makeReq("GET", "/Users/u1/Items", { token: ownerToken, query: { ParentId: "lib_movies" } }), ctx),
+      handleVirtualEmbyRequest(makeReq("GET", "/Items/Counts", { token: ownerToken }), ctx),
+    ]);
+    expect(listSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Marking an item played immediately invalidates the catalog cache so the next read sees Played: true.
+    await handleVirtualEmbyRequest(makeReq("POST", "/Users/u1/PlayedItems/mov_550", { token: ownerToken }), ctx);
+    const afterPlayed = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Items/mov_550", { token: ownerToken }),
+      ctx,
+    );
+    expect(listSpy).toHaveBeenCalledTimes(2);
+    if (afterPlayed.kind === "json") {
+      expect((afterPlayed.body as { UserData: { Played: boolean } }).UserData.Played).toBe(true);
+    }
+
+    // 3. Detail GET passes cacheOnly: true (never blocks on live drive listTree), while PlaybackInfo allows live listing.
+    expect(listDirCalls.length).toBeGreaterThan(0);
+    expect(listDirCalls.every((c) => c.cacheOnly === true)).toBe(true);
+    listDirCalls.length = 0;
+    await handleVirtualEmbyRequest(makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }), ctx);
+    expect(listDirCalls.length).toBeGreaterThan(0);
+    expect(listDirCalls.every((c) => c.cacheOnly === undefined)).toBe(true);
+
+    // 4. Image redirects include structured `tmdbImage` refs for zero-redirect local disk serving.
+    const poster = await handleVirtualEmbyRequest(makeReq("GET", "/Items/mov_550/Images/Primary"), ctx);
+    expect(poster.kind).toBe("redirect");
+    if (poster.kind === "redirect") {
+      expect(poster.tmdbImage).toEqual({ size: "w500", fileName: "fc-poster.jpg" });
+    }
   });
 });

@@ -56,8 +56,8 @@ describe("language preference — 中文 floor: HARD for TV/anime, SOFT fallback
       subtitle: true,
       subtitleCandidateCount: 15,
       drives: [
-        { storageId: "cs_guangya", provider: "guangya", label: "光鸭", space: { totalBytes: 1e12, usedBytes: 0, remainingBytes: 1e12 } },
-        { storageId: "cs_quark", provider: "quark", label: "夸克", space: { totalBytes: 1e12, usedBytes: 0, remainingBytes: 1e12 } },
+        { storageId: "cs_guangya", provider: "guangya", label: "光鸭", space: { totalBytes: 1e12, usedBytes: 0 } },
+        { storageId: "cs_quark", provider: "quark", label: "夸克", space: { totalBytes: 1e12, usedBytes: 0 } },
       ],
     });
     expect(p).toContain("BEFORE calling transferCandidate, call BOTH viewResourceSnapshot() AND viewSubtitleSnapshot()");

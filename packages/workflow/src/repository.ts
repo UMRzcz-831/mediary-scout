@@ -1,5 +1,6 @@
 import {
   DEFAULT_ACCOUNT_ID,
+  assertValidTmdbEnrichmentRecord,
   buildCrossDriveEpisodeOwnership,
   compareEpisodeCodes,
   isStagingJanitorId,
@@ -12,11 +13,15 @@ import {
   type EpisodeCopy,
   type EpisodeCopyFileStatus,
   type EpisodeState,
+  type LocalSubtitle,
   type MediaTitle,
   type MediaType,
   type NotificationEvent,
   type PlaybackProgress,
   type ResourceSnapshot,
+  type TmdbEnrichmentKind,
+  type TmdbEnrichmentMeta,
+  type TmdbEnrichmentRecord,
   type TrackedSeason,
   type TransferAttempt,
   type WorkflowKind,
@@ -532,6 +537,40 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     accountId: string,
     filter?: { tmdbId?: number; mediaType?: MediaType },
   ): Promise<PlaybackProgress[]>;
+  /** Persist a local-volume external subtitle row, deduplicated by `(accountId, tmdbId, mediaType, seasonNumber, episodeCode, sha256)`.
+   *  When `options.maxPerEpisode` is provided, rejects inserts that would exceed the per-episode cap atomically. */
+  upsertLocalSubtitle?(
+    entry: LocalSubtitle,
+    options?: { maxPerEpisode?: number },
+  ): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }>;
+  /** List local-volume subtitles for an account + title, optionally narrowed to season and/or episode. */
+  listLocalSubtitles?(input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    seasonNumber?: number;
+    episodeCode?: string;
+  }): Promise<LocalSubtitle[]>;
+  /** Fetch one local subtitle row owned by `accountId`. */
+  getLocalSubtitleById?(input: { accountId: string; id: string }): Promise<LocalSubtitle | null>;
+  /** Delete one local subtitle row owned by `accountId` and return the deleted row (for disk unlink), or null if absent. */
+  deleteLocalSubtitle?(input: { accountId: string; id: string }): Promise<LocalSubtitle | null>;
+  /** Fetch one persisted TMDB enrichment cache row (`seasonNumber === 0` for title, `>= 1` for season). */
+  getTmdbEnrichment?(input: {
+    tmdbKind: TmdbEnrichmentKind;
+    tmdbId: number;
+    seasonNumber: number;
+  }): Promise<TmdbEnrichmentRecord | null>;
+  /** Batch-load persisted TMDB enrichment rows (title + all cached seasons) for a set of titles in one pass. */
+  listTmdbEnrichments?(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentRecord[]>;
+  /** Lightweight freshness-only projection for the progressive background warmer (omits heavy payloads). */
+  listTmdbEnrichmentMeta?(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentMeta[]>;
+  /** Upsert one persisted TMDB enrichment cache row keyed by `(tmdbKind, tmdbId, seasonNumber)`. */
+  upsertTmdbEnrichment?(record: TmdbEnrichmentRecord): Promise<void>;
   // recordDeadLink + listDeadLinkKeys come from DeadLinkStore.
 }
 
@@ -561,6 +600,8 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   private readonly driveSpaceCache = new Map<string, DriveSpaceCacheEntry>();
   private readonly episodeCopies = new Map<string, EpisodeCopy>();
   private readonly playbackProgress = new Map<string, PlaybackProgress>();
+  private readonly localSubtitles = new Map<string, LocalSubtitle>();
+  private readonly tmdbEnrichments = new Map<string, TmdbEnrichmentRecord>();
 
   async getSetting(key: string): Promise<string | null> {
     return this.settings.get(key) ?? null;
@@ -1068,6 +1109,151 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       })
       .sort((a, b) => b.lastPlayedAt.localeCompare(a.lastPlayedAt))
       .map((entry) => ({ ...entry }));
+  }
+
+  async upsertLocalSubtitle(
+    entry: LocalSubtitle,
+    options?: { maxPerEpisode?: number },
+  ): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }> {
+    const tmdbId = Math.trunc(entry.tmdbId);
+    const seasonNumber = Math.trunc(entry.seasonNumber);
+    let existingForEpisodeCount = 0;
+    for (const existing of this.localSubtitles.values()) {
+      if (
+        existing.accountId === entry.accountId &&
+        existing.tmdbId === tmdbId &&
+        existing.mediaType === entry.mediaType &&
+        existing.seasonNumber === seasonNumber &&
+        existing.episodeCode === entry.episodeCode
+      ) {
+        existingForEpisodeCount += 1;
+        if (existing.sha256 === entry.sha256) {
+          return { subtitle: { ...existing }, deduplicated: true };
+        }
+      }
+    }
+    if (this.localSubtitles.has(entry.id)) {
+      throw new Error(`LOCAL_SUBTITLE_DUPLICATE_ID: subtitle id ${entry.id} already exists`);
+    }
+    if (options?.maxPerEpisode !== undefined && existingForEpisodeCount >= options.maxPerEpisode) {
+      throw new Error(
+        `LOCAL_SUBTITLE_LIMIT_REACHED: ${entry.episodeCode} already has ${options.maxPerEpisode} local subtitles`,
+      );
+    }
+    const stored: LocalSubtitle = {
+      ...entry,
+      tmdbId,
+      seasonNumber,
+      sizeBytes: Math.max(0, Math.trunc(entry.sizeBytes)),
+    };
+    this.localSubtitles.set(stored.id, stored);
+    return { subtitle: { ...stored }, deduplicated: false };
+  }
+
+  async listLocalSubtitles(input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    seasonNumber?: number;
+    episodeCode?: string;
+  }): Promise<LocalSubtitle[]> {
+    const tmdbId = Math.trunc(input.tmdbId);
+    const seasonFilter = input.seasonNumber === undefined ? undefined : Math.trunc(input.seasonNumber);
+    return [...this.localSubtitles.values()]
+      .filter((row) => {
+        if (row.accountId !== input.accountId) return false;
+        if (row.tmdbId !== tmdbId) return false;
+        if (row.mediaType !== input.mediaType) return false;
+        if (seasonFilter !== undefined && row.seasonNumber !== seasonFilter) return false;
+        if (input.episodeCode !== undefined && row.episodeCode !== input.episodeCode) return false;
+        return true;
+      })
+      .sort(
+        (a, b) =>
+          a.seasonNumber - b.seasonNumber ||
+          compareEpisodeCodes(a.episodeCode, b.episodeCode) ||
+          a.createdAt.localeCompare(b.createdAt) ||
+          a.id.localeCompare(b.id),
+      )
+      .map((row) => ({ ...row }));
+  }
+
+  async getLocalSubtitleById(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
+    const found = this.localSubtitles.get(input.id);
+    if (!found || found.accountId !== input.accountId) return null;
+    return { ...found };
+  }
+
+  async deleteLocalSubtitle(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
+    const found = this.localSubtitles.get(input.id);
+    if (!found || found.accountId !== input.accountId) return null;
+    this.localSubtitles.delete(input.id);
+    return { ...found };
+  }
+
+  async getTmdbEnrichment(input: {
+    tmdbKind: TmdbEnrichmentKind;
+    tmdbId: number;
+    seasonNumber: number;
+  }): Promise<TmdbEnrichmentRecord | null> {
+    const key = tmdbEnrichmentKey(input);
+    const found = this.tmdbEnrichments.get(key);
+    return found ? structuredClone(found) : null;
+  }
+
+  async listTmdbEnrichments(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentRecord[]> {
+    if (keys.length === 0) return [];
+    const allowed = new Set(keys.map((k) => `${k.tmdbKind}:${Math.trunc(k.tmdbId)}`));
+    const out: TmdbEnrichmentRecord[] = [];
+    for (const record of this.tmdbEnrichments.values()) {
+      if (allowed.has(`${record.tmdbKind}:${record.tmdbId}`)) {
+        out.push(structuredClone(record));
+      }
+    }
+    return out;
+  }
+
+  async listTmdbEnrichmentMeta(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentMeta[]> {
+    if (keys.length === 0) return [];
+    const allowed = new Set(keys.map((k) => `${k.tmdbKind}:${Math.trunc(k.tmdbId)}`));
+    const out: TmdbEnrichmentMeta[] = [];
+    for (const record of this.tmdbEnrichments.values()) {
+      if (allowed.has(`${record.tmdbKind}:${record.tmdbId}`)) {
+        out.push({
+          tmdbKind: record.tmdbKind,
+          tmdbId: record.tmdbId,
+          seasonNumber: record.seasonNumber,
+          ...(record.titleData?.status ? { status: record.titleData.status } : {}),
+          fetchedAt: record.fetchedAt,
+        });
+      }
+    }
+    return out;
+  }
+
+  async upsertTmdbEnrichment(record: TmdbEnrichmentRecord): Promise<void> {
+    assertValidTmdbEnrichmentRecord(record);
+    const normalized: TmdbEnrichmentRecord =
+      record.seasonNumber === 0 && record.titleData
+        ? structuredClone({
+            tmdbKind: record.tmdbKind,
+            tmdbId: record.tmdbId,
+            seasonNumber: 0 as const,
+            titleData: record.titleData,
+            fetchedAt: record.fetchedAt,
+          })
+        : structuredClone({
+            tmdbKind: "tv" as const,
+            tmdbId: record.tmdbId,
+            seasonNumber: record.seasonNumber,
+            seasonData: record.seasonData!,
+            fetchedAt: record.fetchedAt,
+          });
+    this.tmdbEnrichments.set(tmdbEnrichmentKey(normalized), normalized);
   }
 
   async obtainedEpisodesForSeason(
@@ -2616,4 +2802,12 @@ function playbackProgressKey(input: {
   episodeNumber: number;
 }): string {
   return `${input.accountId}\u0000${Math.trunc(input.tmdbId)}\u0000${input.mediaType}\u0000${Math.trunc(input.seasonNumber)}\u0000${Math.trunc(input.episodeNumber)}`;
+}
+
+function tmdbEnrichmentKey(input: {
+  tmdbKind: TmdbEnrichmentKind;
+  tmdbId: number;
+  seasonNumber: number;
+}): string {
+  return `${input.tmdbKind}\u0000${Math.trunc(input.tmdbId)}\u0000${Math.trunc(input.seasonNumber)}`;
 }

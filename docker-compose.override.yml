@@ -1,11 +1,6 @@
 services:
   updater:
     profiles: [manual-update]
-  web:
-    environment:
-      MEDIA_TRACK_DATA_DIR: /app/data
-    volumes:
-      - mediary-data:/app/data
   prowlarr:
     image: lscr.io/linuxserver/prowlarr:latest
     environment:
@@ -23,5 +18,4 @@ services:
         max-file: "3"
     restart: unless-stopped
 volumes:
-  mediary-data:
   prowlarr-config:
