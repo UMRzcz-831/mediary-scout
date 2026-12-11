@@ -4,7 +4,6 @@ import {
   handleOAuthAuthorizePost,
 } from "../../../../../lib/mcp/oauth";
 
-export const runtime = "nodejs";
 
 export async function GET(request: NextRequest) {
   await connection();

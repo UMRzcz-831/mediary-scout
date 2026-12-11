@@ -2,7 +2,6 @@ import { connection, NextResponse, type NextRequest } from "next/server";
 import { isOAuthAvailable } from "../../../lib/mcp/oauth";
 import { canonicalMcpResourceUri, resolveCanonicalMcpOrigin } from "../../../lib/mcp/origin";
 
-export const runtime = "nodejs";
 
 export async function GET(request: NextRequest) {
   await connection();
