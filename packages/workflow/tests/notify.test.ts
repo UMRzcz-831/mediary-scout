@@ -1,5 +1,7 @@
+import { createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
+  assertSafeWebhookUrl,
   buildNotifyMessage,
   createBarkChannel,
   createNotifyChannelsFromEnv,
@@ -8,7 +10,10 @@ import {
   createWeComChannel,
   dispatchNotifications,
   driveDisplayName,
+  parseWebhookAuthHeader,
   resolveDriveSourceLabels,
+  signStandardWebhookPayload,
+  type NotificationEvent,
   type NotificationReport,
   type NotifyFetch,
 } from "../src/index.js";
@@ -350,5 +355,188 @@ describe("buildNotifyMessage — rich per-channel push payload (L2)", () => {
       movieReport({ seasonLabel: "第 1 季", mediaType: "tv", year: 2026, status: "airing", lines: ["已获取至最新第 6 集"] }),
     );
     expect(msg.title).toBe("热辣滚烫 第 1 季");
+  });
+});
+
+describe("Webhook v2 & SSRF hardening", () => {
+  const sampleNotification: NotificationEvent = {
+    id: "notif_1",
+    workflowRunId: "run_1",
+    kind: "movie_init",
+    title: "沙丘 2",
+    body: "已获取入库",
+    createdAt: "2026-12-11T10:00:00.000Z",
+    report: {
+      titleName: "沙丘 2",
+      seasonLabel: null,
+      status: "acquired",
+      lines: ["已获取入库"],
+      newlyObtained: ["E01"],
+      realMissing: [],
+      driveLabels: ["115 网盘"],
+      tmdbId: 693134,
+      mediaType: "movie",
+      year: 2024,
+    },
+  };
+
+  it("sends Bearer and custom authHeader variants", async () => {
+    const bearerReqs: RecordedRequest[] = [];
+    const bearerCh = createWebhookChannel({
+      url: "https://grok.example.com/routine",
+      authHeader: "Bearer grok_secret_token",
+      fetchImpl: recordingFetch(bearerReqs),
+    });
+    await bearerCh.send(message, { notification: sampleNotification });
+    expect(bearerReqs[0]?.headers["Authorization"]).toBe("Bearer grok_secret_token");
+
+    const customReqs: RecordedRequest[] = [];
+    const customCh = createWebhookChannel({
+      url: "https://hooks.example.com/ingest",
+      authHeader: "X-Routine-Key: custom_val_123",
+      fetchImpl: recordingFetch(customReqs),
+    });
+    await customCh.send(message, { notification: sampleNotification });
+    expect(customReqs[0]?.headers["X-Routine-Key"]).toBe("custom_val_123");
+    expect(customReqs[0]?.headers["Authorization"]).toBeUndefined();
+  });
+
+  it("emits valid Standard Webhooks HMAC-SHA256 headers for whsec_ and plain secrets", async () => {
+    const rawKey = Buffer.from("super-secret-signing-key-32-bytes!");
+    const whsecSecret = `whsec_${rawKey.toString("base64")}`;
+    const requests: RecordedRequest[] = [];
+    const channel = createWebhookChannel({
+      url: "https://hooks.example.com/signed",
+      secret: whsecSecret,
+      fetchImpl: recordingFetch(requests),
+    });
+
+    await channel.send(message, { notification: sampleNotification });
+
+    const req = requests[0]!;
+    const webhookId = req.headers["webhook-id"]!;
+    const timestamp = req.headers["webhook-timestamp"]!;
+    const signature = req.headers["webhook-signature"]!;
+    expect(webhookId).toMatch(/^msg_/);
+    expect(timestamp).toMatch(/^\d+$/);
+    const expectedMac = createHmac("sha256", rawKey)
+      .update(`${webhookId}.${timestamp}.${req.body}`)
+      .digest("base64");
+    expect(signature).toBe(`v1,${expectedMac}`);
+
+    // Plain UTF-8 secret also produces verifiable HMAC-SHA256
+    const plainSig = signStandardWebhookPayload("plain-secret", "msg_1", "1700000000", "{\"a\":1}");
+    const plainExpected = createHmac("sha256", Buffer.from("plain-secret", "utf8"))
+      .update("msg_1.1700000000.{\"a\":1}")
+      .digest("base64");
+    expect(plainSig).toBe(`v1,${plainExpected}`);
+  });
+
+  it("includes schemaVersion 2, event, occurredAt, and structured data fields", async () => {
+    const requests: RecordedRequest[] = [];
+    const channel = createWebhookChannel({
+      url: "https://hooks.example.com/v2",
+      fetchImpl: recordingFetch(requests),
+    });
+    await channel.send(message, { notification: sampleNotification });
+
+    const parsed = JSON.parse(requests[0]!.body);
+    expect(parsed).toMatchObject({
+      title: message.title,
+      text: message.text,
+      schemaVersion: 2,
+      event: "run.completed",
+      occurredAt: "2026-12-11T10:00:00.000Z",
+      data: {
+        notificationId: "notif_1",
+        runId: "run_1",
+        kind: "movie_init",
+        status: "acquired",
+        tmdbId: 693134,
+        mediaType: "movie",
+        driveLabels: ["115 网盘"],
+        newlyObtained: ["E01"],
+        realMissing: [],
+      },
+    });
+  });
+
+  it("filters notifications by configured webhook events and wires env config", async () => {
+    const requests: RecordedRequest[] = [];
+    const channel = createWebhookChannel({
+      url: "https://hooks.example.com/filtered",
+      events: ["run.failed"],
+      fetchImpl: recordingFetch(requests),
+    });
+
+    await channel.send(message, { notification: sampleNotification }); // run.completed -> skipped
+    expect(requests).toHaveLength(0);
+
+    await channel.send(message, {
+      notification: {
+        ...sampleNotification,
+        report: { ...sampleNotification.report!, status: "failed" },
+      },
+    });
+    expect(requests).toHaveLength(1);
+    expect(JSON.parse(requests[0]!.body).event).toBe("run.failed");
+
+    const envReqs: RecordedRequest[] = [];
+    const envChannels = createNotifyChannelsFromEnv(
+      {
+        MEDIA_TRACK_PUSH_WEBHOOK_URL: "https://hooks.example.com/env",
+        MEDIA_TRACK_PUSH_WEBHOOK_AUTH_HEADER: "Bearer env_tok",
+        MEDIA_TRACK_PUSH_WEBHOOK_SECRET: "whsec_dGVzdA==",
+        MEDIA_TRACK_PUSH_WEBHOOK_EVENTS: "replace.replied, patrol.digest",
+      },
+      recordingFetch(envReqs),
+    );
+    expect(envChannels).toHaveLength(1);
+    await envChannels[0]!.send(message, { notification: sampleNotification }); // run.completed -> skipped
+    expect(envReqs).toHaveLength(0);
+    await envChannels[0]!.send(message, {
+      notification: { ...sampleNotification, kind: "daily_digest" },
+    });
+    expect(envReqs).toHaveLength(1);
+    expect(envReqs[0]!.headers["Authorization"]).toBe("Bearer env_tok");
+    expect(envReqs[0]!.headers["webhook-signature"]).toMatch(/^v1,/);
+    expect(JSON.parse(envReqs[0]!.body).event).toBe("patrol.digest");
+  });
+
+  it("allows LAN RFC1918 IP (192.168.1.50) and rejects loopback, metadata, and CRLF injection", async () => {
+    const lanReqs: RecordedRequest[] = [];
+    const lanCh = createWebhookChannel({
+      url: "http://192.168.1.50:5678/webhook",
+      fetchImpl: recordingFetch(lanReqs),
+    });
+    await lanCh.send(message);
+    expect(lanReqs).toHaveLength(1);
+
+    for (const badUrl of [
+      "http://127.0.0.1:8080/hook",
+      "http://[::1]:8080/hook",
+      "http://localhost:3000/hook",
+      "http://169.254.169.254/latest/meta-data/",
+      "https://example.com/hook\r\nX-Injected: 1",
+    ]) {
+      expect(() => assertSafeWebhookUrl(badUrl)).toThrow();
+      const ch = createWebhookChannel({ url: badUrl, fetchImpl: recordingFetch([]) });
+      await expect(ch.send(message)).rejects.toThrow();
+    }
+
+    expect(() => parseWebhookAuthHeader("Bearer abc\r\nEvil: 1")).toThrow(/control characters/);
+    const badHeaderCh = createWebhookChannel({
+      url: "https://example.com/hook",
+      authHeader: "Bearer abc\nEvil: 1",
+      fetchImpl: recordingFetch([]),
+    });
+    await expect(badHeaderCh.send(message)).rejects.toThrow(/control characters/);
+
+    const badSecretCh = createWebhookChannel({
+      url: "https://example.com/hook",
+      secret: "sec\r\n",
+      fetchImpl: recordingFetch([]),
+    });
+    await expect(badSecretCh.send(message)).rejects.toThrow(/control characters/);
   });
 });

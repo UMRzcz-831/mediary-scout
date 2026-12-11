@@ -1,5 +1,12 @@
-import { describe, it, expect } from "vitest";
-import { pickFreePort, waitForHealthy, buildServerEnv, httpProbe, resolveServerEntry } from "../src/server-launch.js";
+import { describe, it, expect, vi } from "vitest";
+import {
+  pickFreePort,
+  resolveDesktopPort,
+  waitForHealthy,
+  buildServerEnv,
+  httpProbe,
+  resolveServerEntry,
+} from "../src/server-launch.js";
 
 describe("pickFreePort", () => {
   it("returns a usable positive port", async () => {
@@ -80,5 +87,28 @@ describe("resolveServerEntry", () => {
   it("points at the local standalone build in dev", () => {
     expect(resolveServerEntry({ isPackaged: false, resourcesPath: "/x", repoRoot: "/repo" }))
       .toBe("/repo/apps/web/.next/standalone/apps/web/server.js");
+  });
+});
+
+describe("resolveDesktopPort", () => {
+  it("returns valid MEDIA_TRACK_DESKTOP_PORT without calling pickPort", async () => {
+    for (const [raw, expected] of [
+      ["1024", 1024],
+      ["3000", 3000],
+      [" 8080 ", 8080],
+      ["65535", 65535],
+    ] as const) {
+      const pickPort = vi.fn(async () => 49152);
+      await expect(resolveDesktopPort({ MEDIA_TRACK_DESKTOP_PORT: raw }, pickPort)).resolves.toBe(expected);
+      expect(pickPort).not.toHaveBeenCalled();
+    }
+  });
+
+  it("ignores missing, invalid, or out-of-range MEDIA_TRACK_DESKTOP_PORT and falls back to pickPort", async () => {
+    for (const raw of [undefined, "", "   ", "0", "80", "1023", "65536", "-1", "3000.5", "abc", "3000abc"]) {
+      const pickPort = vi.fn(async () => 49152);
+      await expect(resolveDesktopPort({ MEDIA_TRACK_DESKTOP_PORT: raw }, pickPort)).resolves.toBe(49152);
+      expect(pickPort).toHaveBeenCalledTimes(1);
+    }
   });
 });
