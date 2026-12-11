@@ -372,4 +372,31 @@ describe("bridgeV2WorkflowToResult — V2 facts → per-season WorkflowResult sh
 
     expect(result.seasons[0]!.season.status).toBe("active");
   });
+
+  it("type3 multi-drive no-op patrol preserves intent.storageDirectoryId when v2.directories.seasonDirectoryIds is empty", () => {
+    const result = bridgeV2WorkflowToResult({
+      title,
+      mode: "type3",
+      seasons: [
+        {
+          seasonNumber: 1,
+          totalEpisodes: 3,
+          latestAiredEpisode: 3,
+          qualityPreference: "4K",
+          storageDirectoryId: "existing_season_1_dir",
+          status: "active",
+        },
+      ],
+      v2: v2Result({
+        directories: { showDirectoryId: "", seasonDirectoryIds: { 1: "" }, stagingDirectoryId: "" },
+        missingBefore: [],
+        obtained: ["S01E01", "S01E02", "S01E03"],
+        stillMissing: [],
+      }),
+      workflowRunId: "run-noop",
+      now: () => "2026-09-04T00:00:00.000Z",
+    });
+
+    expect(result.seasons[0]!.season.storageDirectoryId).toBe("existing_season_1_dir");
+  });
 });

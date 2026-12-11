@@ -675,4 +675,136 @@ describe("runner-v2 persist wrappers — V2 engine results persisted in the exis
     // …yet no earlier copy was re-recorded under this run.
     expect(await repository.listEpisodeCopies(season3.id)).toEqual(copiesBefore);
   });
+
+  it("multi-drive type3 no-op patrol preserves existing primary storageDirectoryId and never steals secondary drive directoryId", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const seededSeason: TrackedSeason = { ...trackedSeason(), storageDirectoryId: "primary_s1_dir", totalEpisodes: 4, latestAiredEpisode: 2 };
+    const localEpisodes = createEpisodeStates({ trackedSeasonId: seededSeason.id, seasonNumber: 1, totalEpisodes: 4, latestAiredEpisode: 2 }).map((ep) =>
+      ep.airStatus === "aired" ? { ...ep, obtained: true, verifiedFileIds: [`f115_${ep.episodeCode}`] } : ep,
+    );
+    await repository.saveWorkflowRunSnapshot({
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      title: tvTitle,
+      season: seededSeason,
+      workflowRun: { id: "run_seed_noop", kind: "type2_init", status: "succeeded", trackedSeasonId: seededSeason.id, startedAt: "2026-11-01T00:00:00.000Z", finishedAt: "2026-11-01T00:00:00.000Z", auditEvents: [] },
+      episodes: localEpisodes,
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+
+    const exec115 = new FakeStorageExecutor();
+    const execUc = new FakeStorageExecutor();
+    await runType3MonitoringV2AndPersist({
+      title: tvTitle,
+      season: seededSeason,
+      episodes: localEpisodes,
+      crossDriveObtained: ["S01E01", "S01E02"],
+      categoryParentId: "115_tv_root",
+      resourceProvider: emptyProvider(),
+      storage: exec115,
+      model: searchThenReportModel(),
+      repository,
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      drives: [
+        { storageId: "cs_115", provider: "pan115", label: "115 网盘", storage: exec115, parents: { tv: "115_tv_root", anime: "115_anime_root", movies: "115_movies_root" }, space: { totalBytes: 10 * 1024 ** 4, usedBytes: 1 * 1024 ** 4 } },
+        { storageId: "cs_uc", provider: "uc", label: "UC网盘", storage: execUc, parents: { tv: "uc_tv_root", anime: "uc_anime_root", movies: "uc_movies_root" }, space: { totalBytes: 6 * 1024 ** 4, usedBytes: 1 * 1024 ** 4 } },
+      ],
+      workflowRun: { id: "run_noop_preserve", startedAt: "2026-11-07T00:11:00.000Z", finishedAt: null },
+      now: () => "2026-11-07T00:12:00.000Z",
+    });
+
+    const persisted = await repository.getTrackedSeasonState(seededSeason.id, {
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+    });
+    expect(persisted?.season.storageDirectoryId).toBe("primary_s1_dir");
+
+    // Also verify when only a secondary drive was touched during a patrol, the primary drive keeps its own storageDirectoryId.
+    const secondaryExec = new FakeStorageExecutor();
+    const secondaryShow = await secondaryExec.createDirectory({ name: "示例剧 (2024) {tmdb-100}", parentId: "uc_tv_root" });
+    const secondarySeasonDir = await secondaryExec.createDirectory({ name: "Season 01", parentId: secondaryShow });
+    secondaryExec.listVideoFiles = async (dirId: string) =>
+      dirId === secondarySeasonDir
+        ? [{ id: "fuc_S01E03", storageDirectoryId: secondarySeasonDir, name: "示例剧.S01E03.mkv", sizeBytes: 1_000, episodeCode: "S01E03", providerFileId: "fuc_S01E03" }]
+        : [];
+    secondaryExec.listTree = async () => [
+      { path: "示例剧.S01E03.mkv", providerFileId: "fuc_S01E03", sizeBytes: 1_000 },
+    ];
+    const e3CandidateProvider: ResourceProvider = {
+      search: async ({ keyword }): Promise<ResourceSnapshot> => ({
+        id: "snap_e3",
+        provider: "pansou",
+        keyword,
+        createdAt: "2026-11-08T00:00:00.000Z",
+        candidates: [{ id: "cand_e3", snapshotId: "snap_e3", index: 0, title: "示例剧 S01E03", type: "uc" as never, source: "pansou", providerPayload: { url: "https://drive.uc.cn/s/e3e3e3e3e3e3" } }],
+      }),
+    };
+    let step = 0;
+    const tool = (name: string, input: unknown) => ({
+      content: [{ type: "tool-call" as const, toolCallId: `c_sec_${step}`, toolName: name, input: JSON.stringify(input) }],
+      finishReason: { unified: "tool-calls" as const, raw: "tool-calls" as const },
+      usage: USAGE,
+      warnings: [],
+    });
+    const secondaryModel = new MockLanguageModelV3({
+      doGenerate: async () => {
+        step += 1;
+        if (step === 1) return tool("viewResourceSnapshot", {});
+        if (step === 2) return tool("transferCandidate", { snapshotId: "s1", candidateId: "s1-1", storageId: "cs_uc" });
+        if (step === 3) return tool("moveToSeason", { moves: [{ season: 1, fileIds: ["cs_uc::fuc_S01E03"] }] });
+        if (step === 4) return tool("markObtained", { codes: ["S01E03"] });
+        if (step === 5) return tool("discardStaging", {});
+        if (step === 6) return tool("finish", {});
+        return { content: [{ type: "text" as const, text: "done" }], finishReason: { unified: "stop" as const, raw: "stop" as const }, usage: USAGE, warnings: [] };
+      },
+    });
+    secondaryExec.transfer = async (input) => ({
+      id: `${input.workflowRunId}_t1`,
+      workflowRunId: input.workflowRunId,
+      candidateId: input.candidate.id,
+      status: "succeeded",
+      providerMessage: "",
+      materializedFileIds: ["fuc_S01E03"],
+    });
+    const s3Season: TrackedSeason = { ...seededSeason, latestAiredEpisode: 3 };
+    const s3Episodes = createEpisodeStates({ trackedSeasonId: s3Season.id, seasonNumber: 1, totalEpisodes: 4, latestAiredEpisode: 3 }).map((ep) =>
+      ep.episodeCode === "S01E01" || ep.episodeCode === "S01E02"
+        ? { ...ep, obtained: true, verifiedFileIds: [`f115_${ep.episodeCode}`] }
+        : ep,
+    );
+    await runType3MonitoringV2AndPersist({
+      title: tvTitle,
+      season: s3Season,
+      episodes: s3Episodes,
+      crossDriveObtained: ["S01E01", "S01E02"],
+      categoryParentId: "115_tv_root",
+      resourceProvider: e3CandidateProvider,
+      storage: exec115,
+      model: secondaryModel,
+      repository,
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+      drives: [
+        { storageId: "cs_115", provider: "pan115", label: "115 网盘", storage: exec115, parents: { tv: "115_tv_root", anime: "115_anime_root", movies: "115_movies_root" }, space: { totalBytes: 10 * 1024 ** 4, usedBytes: 1 * 1024 ** 4 } },
+        { storageId: "cs_uc", provider: "uc", label: "UC网盘", storage: secondaryExec, parents: { tv: "uc_tv_root", anime: "uc_anime_root", movies: "uc_movies_root" }, space: { totalBytes: 6 * 1024 ** 4, usedBytes: 1 * 1024 ** 4 } },
+      ],
+      workflowRun: { id: "run_secondary_only", startedAt: "2026-11-08T00:11:00.000Z", finishedAt: null },
+      now: () => "2026-11-08T00:12:00.000Z",
+    });
+
+    const primaryAfterSecondary = await repository.getTrackedSeasonState(seededSeason.id, {
+      accountId: "acct_default",
+      connectedStorageId: "cs_115",
+    });
+    const secondaryAfterSecondary = await repository.getTrackedSeasonState(seededSeason.id, {
+      accountId: "acct_default",
+      connectedStorageId: "cs_uc",
+    });
+    expect(primaryAfterSecondary?.season.storageDirectoryId).toBe("primary_s1_dir");
+    expect(secondaryAfterSecondary?.season.storageDirectoryId).toBe(secondarySeasonDir);
+  });
 });

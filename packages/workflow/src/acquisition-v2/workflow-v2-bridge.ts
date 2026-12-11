@@ -51,6 +51,8 @@ export interface V2BridgeSeasonIntent {
   totalEpisodes: number;
   latestAiredEpisode: number;
   qualityPreference: string;
+  /** Existing cloud drive season directory id when known (preserved on multi-drive no-op patrols). */
+  storageDirectoryId?: string;
   /** Persisted status of the season, if any. IGNORED for the completed decision:
    *  bridgeSeason recomputes status purely from the obtained facts (a season is
    *  completed iff fully acquired), so a stale "completed" never sticks a season
@@ -242,7 +244,7 @@ function bridgeSeason(input: {
     seasonNumber: intent.seasonNumber,
     status,
     qualityPreference: intent.qualityPreference,
-    storageDirectoryId: v2.directories.seasonDirectoryIds[intent.seasonNumber] ?? "",
+    storageDirectoryId: v2.directories.seasonDirectoryIds[intent.seasonNumber] || intent.storageDirectoryId || "",
     totalEpisodes: intent.totalEpisodes,
     latestAiredEpisode: intent.latestAiredEpisode,
     latestAiredSource: "metadata",

@@ -172,6 +172,11 @@ export function ActivityFeed({ storageId }: { storageId?: string | undefined }) 
   );
 }
 
+function MediaTypeTag({ type }: { type: "movie" | "tv" | "anime" }) {
+  const label = type === "movie" ? "电影" : type === "tv" ? "剧集" : "动漫";
+  return <span className={`media-type-tag is-${type}`}>{label}</span>;
+}
+
 function poster(posterPath: string | null, title: string, tone: string) {
   const src = tmdbImageUrl(posterPath, "w342");
   return src ? (
@@ -216,6 +221,7 @@ function RunningRow({
           <div className="act-row-body">
             <div className="act-row-head">
               <strong>{run.title}</strong>
+              <MediaTypeTag type={run.type} />
               {seasonLabel(run) ? <span className="act-sub">{seasonLabel(run)}</span> : null}
               {headline ? <span className="act-frac">{headline}</span> : null}
             </div>
@@ -314,6 +320,7 @@ function DemoRunningRow({
           <div className="act-row-body">
             <div className="act-row-head">
               <strong>{item.title}</strong>
+              <MediaTypeTag type={item.type} />
             </div>
             <div className="act-bar">
               <div className="act-bar-fill" style={{ width: `${percent}%` }} />
@@ -364,6 +371,7 @@ function QueuedRow({
           {poster(run.posterPath, run.title, "muted")}
           <div className="act-row-body act-row-inline">
             <strong>{run.title}</strong>
+            <MediaTypeTag type={run.type} />
             {seasonLabel(run) ? <span className="act-sub">{seasonLabel(run)}</span> : null}
             <span className="act-pill">
               <Clock3 size={12} aria-hidden />第 {run.queuePosition} 位{run.missingCount > 0 ? ` · 缺 ${run.missingCount} 集` : ""}
@@ -429,6 +437,7 @@ function CompletedRow({
           {poster(item.posterPath, item.title, ok ? "success" : "warn")}
           <div className="act-row-body act-row-inline">
             <strong>{item.title}</strong>
+            {item.mediaType ? <MediaTypeTag type={item.mediaType} /> : null}
             {item.seasonLabel ? <span className="act-sub">{item.seasonLabel}</span> : null}
             <span className={`act-pill ${ok ? "tone-success" : "tone-warn"}`}>
               {ok ? <CheckCircle2 size={12} aria-hidden /> : <TriangleAlert size={12} aria-hidden />}

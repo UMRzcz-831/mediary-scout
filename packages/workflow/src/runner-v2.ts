@@ -734,6 +734,24 @@ function appendMultiDriveBreakdownToNotifications(
   });
 }
 
+function resolvePrimarySeasonDirectoryId(input: {
+  primaryStorageId: string | null;
+  seasonNumber: number;
+  fallbackDirectoryId: string;
+  touchedTargetDrives?: BridgedV2Result["touchedTargetDrives"];
+}): string {
+  const touched = input.touchedTargetDrives ?? [];
+  if (touched.length > 0 && input.primaryStorageId) {
+    const primaryTouched = touched.find((drive) => drive.storageId === input.primaryStorageId);
+    const primaryDirId = primaryTouched?.seasonDirectoryIds[input.seasonNumber];
+    if (primaryDirId) {
+      return primaryDirId;
+    }
+    return input.fallbackDirectoryId;
+  }
+  return input.fallbackDirectoryId;
+}
+
 async function persistSingleSeason(input: {
   kind: WorkflowKind;
   title: MediaTitle;
@@ -742,6 +760,7 @@ async function persistSingleSeason(input: {
   repository: WorkflowRepository;
   accountId?: string;
   connectedStorageId?: string | null;
+  existingStorageDirectoryId?: string;
   /** See recordTouchedSeasonCopies. */
   priorObtained?: ReadonlySet<string>;
 }): Promise<void> {
@@ -749,6 +768,19 @@ async function persistSingleSeason(input: {
   const accountId = input.accountId ?? DEFAULT_ACCOUNT_ID;
   const primaryStorageId =
     input.connectedStorageId ?? input.bridged.touchedTargetDrives?.[0]?.storageId ?? null;
+  const primarySeasonDirId = resolvePrimarySeasonDirectoryId({
+    primaryStorageId,
+    seasonNumber: seasonResult.season.seasonNumber,
+    fallbackDirectoryId:
+      input.bridged.touchedTargetDrives && input.bridged.touchedTargetDrives.length > 0
+        ? (input.existingStorageDirectoryId ?? "")
+        : (seasonResult.season.storageDirectoryId || input.existingStorageDirectoryId || ""),
+    touchedTargetDrives: input.bridged.touchedTargetDrives,
+  });
+  const primarySeason =
+    primarySeasonDirId === seasonResult.season.storageDirectoryId
+      ? seasonResult.season
+      : { ...seasonResult.season, storageDirectoryId: primarySeasonDirId };
   const getScans = createLazySeasonScans(
     input.bridged.touchedTargetDrives,
     seasonResult.season.seasonNumber,
@@ -783,7 +815,7 @@ async function persistSingleSeason(input: {
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId !== undefined ? { connectedStorageId: input.connectedStorageId } : {}),
     title: input.title,
-    season: seasonResult.season,
+    season: primarySeason,
     workflowRun: {
       id: input.workflowRun.id,
       kind: input.kind,
@@ -814,6 +846,7 @@ export async function runType2InitializationV2AndPersist(
         totalEpisodes: input.season.totalEpisodes,
         latestAiredEpisode: input.season.latestAiredEpisode,
         qualityPreference: input.season.qualityPreference,
+        storageDirectoryId: input.season.storageDirectoryId,
         status: input.season.status,
       },
     ],
@@ -844,6 +877,7 @@ export async function runType2InitializationV2AndPersist(
     // be the real completion time, not the claim time.
     workflowRun: { ...input.workflowRun, finishedAt: now() },
     repository: input.repository,
+    existingStorageDirectoryId: input.season.storageDirectoryId,
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId != null ? { connectedStorageId: input.connectedStorageId } : {}),
   });
@@ -874,6 +908,7 @@ export async function runType3MonitoringV2AndPersist(
         totalEpisodes: input.season.totalEpisodes,
         latestAiredEpisode: input.season.latestAiredEpisode,
         qualityPreference: input.season.qualityPreference,
+        storageDirectoryId: input.season.storageDirectoryId,
         status: input.season.status,
       },
     ],
@@ -911,6 +946,7 @@ export async function runType3MonitoringV2AndPersist(
     },
     workflowRun: { ...input.workflowRun, finishedAt: now() },
     repository: input.repository,
+    existingStorageDirectoryId: input.season.storageDirectoryId,
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId != null ? { connectedStorageId: input.connectedStorageId } : {}),
     priorObtained: localObtained,
@@ -1112,6 +1148,7 @@ export async function runReplaceRequestV2AndPersist(
       totalEpisodes: season.totalEpisodes,
       latestAiredEpisode: season.latestAiredEpisode,
       qualityPreference: season.qualityPreference,
+      storageDirectoryId: season.storageDirectoryId,
       status: season.status,
     })),
     categoryParentId: input.categoryParentId,
@@ -1159,6 +1196,24 @@ export async function runReplaceRequestV2AndPersist(
         .filter((episode) => episode.obtained && !replaced.has(episode.episodeCode))
         .map((episode) => episode.episodeCode),
     );
+  const existingDirBySeason = new Map(
+    input.seasons.map(({ season }) => [season.seasonNumber, season.storageDirectoryId]),
+  );
+  const seasonWithPrimaryDir = (seasonResult: BridgedV2Result["seasons"][number]): TrackedSeason => {
+    const existingDir = existingDirBySeason.get(seasonResult.season.seasonNumber) ?? "";
+    const resolvedDir = resolvePrimarySeasonDirectoryId({
+      primaryStorageId,
+      seasonNumber: seasonResult.season.seasonNumber,
+      fallbackDirectoryId:
+        bridged.touchedTargetDrives && bridged.touchedTargetDrives.length > 0
+          ? existingDir
+          : (seasonResult.season.storageDirectoryId || existingDir),
+      touchedTargetDrives: bridged.touchedTargetDrives,
+    });
+    return resolvedDir === seasonResult.season.storageDirectoryId
+      ? seasonResult.season
+      : { ...seasonResult.season, storageDirectoryId: resolvedDir };
+  };
   const allReplaceCopies: EpisodeCopy[] = [];
   for (const seasonResult of bridged.seasons) {
     if (seasonResult === lock) continue;
@@ -1179,7 +1234,7 @@ export async function runReplaceRequestV2AndPersist(
     await input.repository.saveWorkflowRunSnapshot({
       ...owner,
       title: input.title,
-      season: seasonResult.season,
+      season: seasonWithPrimaryDir(seasonResult),
       workflowRun: {
         id: runId,
         kind: "replace_request",
@@ -1247,7 +1302,7 @@ export async function runReplaceRequestV2AndPersist(
     (run, notifications) => ({
       ...owner,
       title: input.title,
-      season: lock.season,
+      season: seasonWithPrimaryDir(lock),
       workflowRun: {
         ...run,
         id: input.workflowRun.id,
@@ -1293,6 +1348,7 @@ export async function runStagingRecoveryV2AndPersist(
       totalEpisodes: season.totalEpisodes,
       latestAiredEpisode: season.latestAiredEpisode,
       qualityPreference: season.qualityPreference,
+      storageDirectoryId: season.storageDirectoryId,
       status: season.status,
     })),
     categoryParentId: input.categoryParentId,

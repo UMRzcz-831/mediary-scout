@@ -17,7 +17,7 @@ import {
   TriangleAlert,
   XCircle,
 } from "lucide-react";
-import type { NotificationEvent, NotificationReportStatus } from "@media-track/workflow";
+import type { MediaType, NotificationEvent, NotificationReportStatus } from "@media-track/workflow";
 import { getStorageBrand, isRegisteredStorageProvider, landedSize } from "@media-track/workflow";
 import { NotificationsSeenMarker } from "../../components/notifications-seen-marker";
 import { DemoSessionNotifications } from "../../components/demo-session-notifications";
@@ -138,7 +138,11 @@ async function NotificationFeed({ connectedStorageId }: { connectedStorageId: st
   }
   const posterByTmdb = new Map<number, string>();
   const posterByName = new Map<string, string>();
+  const mediaTypeByTmdb = new Map<number, MediaType>();
+  const mediaTypeByName = new Map<string, MediaType>();
   for (const state of trackedStates) {
+    mediaTypeByTmdb.set(state.title.tmdbId, state.title.type);
+    mediaTypeByName.set(state.title.title, state.title.type);
     if (state.title.posterPath) {
       posterByTmdb.set(state.title.tmdbId, state.title.posterPath);
       posterByName.set(state.title.title, state.title.posterPath);
@@ -148,6 +152,11 @@ async function NotificationFeed({ connectedStorageId }: { connectedStorageId: st
     report.posterPath ??
     (report.tmdbId != null ? posterByTmdb.get(report.tmdbId) : undefined) ??
     posterByName.get(report.titleName) ??
+    null;
+  const fallbackMediaType = (report: { mediaType?: MediaType; tmdbId?: number; titleName: string }): MediaType | null =>
+    report.mediaType ??
+    (report.tmdbId != null ? mediaTypeByTmdb.get(report.tmdbId) : undefined) ??
+    mediaTypeByName.get(report.titleName) ??
     null;
 
   if (notifications.length === 0) {
@@ -180,6 +189,9 @@ async function NotificationFeed({ connectedStorageId }: { connectedStorageId: st
                   fallbackPoster={
                     block.notification.report ? fallbackPoster(block.notification.report) : null
                   }
+                  fallbackMediaType={
+                    block.notification.report ? fallbackMediaType(block.notification.report) : null
+                  }
                   fallbackDriveLabel={
                     block.notification.connectedStorageId
                       ? driveLabelById.get(block.notification.connectedStorageId) ?? null
@@ -199,10 +211,12 @@ async function NotificationFeed({ connectedStorageId }: { connectedStorageId: st
 function NotificationCard({
   notification,
   fallbackPoster = null,
+  fallbackMediaType = null,
   fallbackDriveLabel = null,
 }: {
   notification: NotificationEvent;
   fallbackPoster?: string | null;
+  fallbackMediaType?: MediaType | null;
   fallbackDriveLabel?: string | null;
 }) {
   const icon = kindIcon[notification.kind] ?? { tone: "muted", icon: Bell };
@@ -269,6 +283,7 @@ function NotificationCard({
   // proper media card (parity with the WeChat/Bark notification).
   const posterPath = report.posterPath ?? fallbackPoster;
   const posterUrl = tmdbImageUrl(posterPath, "w342");
+  const resolvedMediaType = report.mediaType ?? fallbackMediaType;
 
   return (
     <article className={`feed-card${posterUrl ? " has-poster" : ""}`} data-created-at={notification.createdAt}>
@@ -282,6 +297,11 @@ function NotificationCard({
           <KindIcon size={15} aria-hidden />
         </span>
         <strong className="feed-card-title">{heading}</strong>
+        {resolvedMediaType ? (
+          <span className={`media-type-tag is-${resolvedMediaType}`}>
+            {resolvedMediaType === "movie" ? "电影" : resolvedMediaType === "tv" ? "剧集" : "动漫"}
+          </span>
+        ) : null}
         <span className={`feed-status-pill tone-${status.tone}`}>
           <StatusIcon size={11} aria-hidden />
           {status.label}

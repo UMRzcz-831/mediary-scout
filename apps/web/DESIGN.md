@@ -1,246 +1,70 @@
-# Design System Inspired by Spotify
+# Design System — Scheme C: 鸢尾流光紫 (Iris Lavender & Periwinkle Aura)
 
 ## 1. Visual Theme & Atmosphere
 
-Spotify's web interface is a dark, immersive music player that wraps listeners in a near-black cocoon (`#121212`, `#181818`, `#1f1f1f`) where album art and content become the primary source of color. The design philosophy is "content-first darkness" — the UI recedes into shadow so that music, podcasts, and playlists can glow. Every surface is a shade of charcoal, creating a theater-like environment where the only true color comes from the iconic Spotify Green (`#1ed760`) and the album artwork itself.
+Mediary Scout's web interface uses **Scheme C (鸢尾流光紫 — Iris Lavender & Periwinkle Aura)**: a luminous, high-key light-mode frosted glassmorphism design system. The full-viewport canvas displays a fixed multi-point aurora mesh gradient blending soft iris lavender (`#DDD6FE`), periwinkle (`#C7D2FE`), and blush rose (`#FBCFE8`) over an airy gradient base (`#EDE9FE → #E0E7FF → #FCE7F3`).
 
-The typography uses SpotifyMixUI and SpotifyMixUITitle — proprietary fonts from the CircularSp family (Circular by Lineto, customized for Spotify) with an extensive fallback stack that includes Arabic, Hebrew, Cyrillic, Greek, Devanagari, and CJK fonts, reflecting Spotify's global reach. The type system is compact and functional: 700 (bold) for emphasis and navigation, 600 (semibold) for secondary emphasis, and 400 (regular) for body. Buttons use uppercase with positive letter-spacing (1.4px–2px) for a systematic, label-like quality.
-
-What distinguishes Spotify is its pill-and-circle geometry. Primary buttons use 500px–9999px radius (full pill), circular play buttons use 50% radius, and search inputs are 500px pills. Combined with heavy shadows (`rgba(0,0,0,0.5) 0px 8px 24px`) on elevated elements and a unique inset border-shadow combo (`rgb(18,18,18) 0px 1px 0px, rgb(124,124,124) 0px 0px 0px 1px inset`), the result is an interface that feels like a premium audio device — tactile, rounded, and built for touch.
+Frosted translucent panels (`backdrop-filter: blur(...)`, crisp white glass borders `rgba(255, 255, 255, 0.88)`, and soft indigo-tinted elevation shadows) float above the aurora canvas so the ambient color visibly shines through the `.main` container (`rgba(255, 255, 255, 0.48)`) while keeping content cards (`rgba(255, 255, 255, 0.78)`) and typography (`#1E1B4B`) crisp and WCAG AA compliant (`>= 4.5:1` contrast).
 
 **Key Characteristics:**
-- Near-black immersive dark theme (`#121212`–`#1f1f1f`) — UI disappears behind content
-- Spotify Green (`#1ed760`) as singular brand accent — never decorative, always functional
-- SpotifyMixUI/CircularSp font family with global script support
-- Pill buttons (500px–9999px) and circular controls (50%) — rounded, touch-optimized
-- Uppercase button labels with wide letter-spacing (1.4px–2px)
-- Heavy shadows on elevated elements (`rgba(0,0,0,0.5) 0px 8px 24px`)
-- Semantic colors: negative red (`#f3727f`), warning orange (`#ffa42b`), announcement blue (`#539df5`)
-- Album art as the primary color source — the UI is achromatic by design
+- **Luminous aurora mesh canvas** (`color-scheme: light`, `background-attachment: fixed`) — airy, never flat gray or dark
+- **Iris Indigo → Violet brand gradient** (`#6366F1 → #9333EA`) with `#ffffff` ink for active navigation, primary CTAs, active tabs/pills, and progress fills
+- **Frosted glassmorphism containers** — `.sidebar` (`blur(20px)`), `.main` (`blur(12px)`, 48% opacity), cards (`blur(16px)`, 78% opacity -> 94% on hover)
+- **High-contrast deep-indigo ink** (`#1E1B4B`, `#3B3F63`, `#52587A`) and indigo-tinted translucent borders (`rgba(99, 102, 241, 0.18)`)
+- **Offline/LAN-safe system + local geometric sans stack** (no external Google Fonts `<link>` or `@import`)
 
 ## 2. Color Palette & Roles
 
-### Primary Brand
-- **Spotify Green** (`#1ed760`): Primary brand accent — play buttons, active states, CTAs
-- **Near Black** (`#121212`): Deepest background surface
-- **Dark Surface** (`#181818`): Cards, containers, elevated surfaces
-- **Mid Dark** (`#1f1f1f`): Button backgrounds, interactive surfaces
+### Canvas & Glass Surfaces
+- **Base** (`--bg-base: #EDE9FE`): Base lavender tint behind the aurora mesh
+- **Surface** (`--bg-surface: rgba(255, 255, 255, 0.72)`): Sidebar & elevated frosted containers
+- **Raised** (`--bg-raised: rgba(255, 255, 255, 0.62)`): Secondary surface & chips
+- **Card** (`--bg-card: rgba(255, 255, 255, 0.78)`): Primary cards (hover `rgba(255, 255, 255, 0.94)`)
+- **Card Alt** (`--bg-card-alt: rgba(248, 247, 255, 0.85)`): Nested details & drawers
+- **Main Container** (`.main`): `rgba(255, 255, 255, 0.48)` with `blur(12px)` so the aurora mesh shines through
+- **Chip Hover** (`--bg-chip-hover: rgba(99, 102, 241, 0.14)`): Interactive pill/list hover
 
-### Text
-- **White** (`#ffffff`): `--text-base`, primary text
-- **Silver** (`#b3b3b3`): Secondary text, muted labels, inactive nav
-- **Near White** (`#cbcbcb`): Slightly brighter secondary text
-- **Light** (`#fdfdfd`): Near-pure white for maximum emphasis
+### Primary Brand Accent
+- **Iris Indigo** (`--accent: #6366F1`): Focus rings, active underlines, links
+- **Violet Strong** (`--accent-strong: #7C3AED` / `--accent-hover: #7C3AED`): Active tab labels & badges
+- **Deep Indigo Press** (`--accent-press: #4F46E5`): Pressed button state
+- **Brand Gradient** (`--accent-gradient: linear-gradient(135deg, #6366F1 0%, #9333EA 100%)`): `.brand-mark`, `.nav-item.is-active`, `.primary-button`, `.filter-pill.is-active`, `.library-type-tab.is-active`, `.obtained-track`, `.act-bar-fill`, `.demo-banner`
+- **Soft Accent Tint** (`--accent-soft: rgba(99, 102, 241, 0.12)`): Hover & focus halos
 
-### Semantic
-- **Negative Red** (`#f3727f`): `--text-negative`, error states
-- **Warning Orange** (`#ffa42b`): `--text-warning`, warning states
-- **Announcement Blue** (`#539df5`): `--text-announcement`, info states
+### Text & Borders (WCAG AA >= 4.5:1)
+- **Primary Ink** (`--text: #1E1B4B`): Headings, titles, primary copy
+- **Soft Ink** (`--text-soft: #3B3F63`): Secondary body text, inactive pills
+- **Muted Ink** (`--text-muted: #52587A`): Metadata, labels, inactive nav
+- **Faint Ink** (`--text-faint: #6D7394`): Fine print, placeholders
+- **Border** (`--border: rgba(99, 102, 241, 0.18)`): Input & chip borders
+- **Border Soft** (`--border-soft: rgba(99, 102, 241, 0.34)`): Hover/active borders
+- **Divider** (`--divider: rgba(99, 102, 241, 0.14)`): Hairline separators
+- **Glass Highlight** (`--glass-border: rgba(255, 255, 255, 0.88)`): Specular edge on glass cards
 
-### Surface & Border
-- **Dark Card** (`#252525`): Elevated card surface
-- **Mid Card** (`#272727`): Alternate card surface
-- **Border Gray** (`#4d4d4d`): Button borders on dark
-- **Light Border** (`#7c7c7c`): Outlined button borders, muted links
-- **Separator** (`#b3b3b3`): Divider lines
-- **Light Surface** (`#eeeeee`): Light-mode buttons (rare)
-- **Spotify Green Border** (`#1db954`): Green accent border variant
+### Semantic & Media Type Badges
+- **Success / Obtained** (`#047857` on `#DCFCE7`): Completed library items, obtained episodes, healthy drives
+- **In-Progress / Indigo** (`#4338CA` on `#E0E7FF`): Airing / tracking shows, active stepper stage
+- **Warning / Amber** (`#B45309` on `#FEF3C7`): Missing episodes, frozen drives, cautions
+- **Negative / Error** (`--negative: #B91C1C` on `#FEE2E2`): Missing aired episodes, swap requests, errors
+- **Media Type Tags**:
+  - **电影 (Movie)**: `.wall-type-tag.is-movie` (`#0284C7` + `#ffffff`), `.media-type-tag.is-movie` (`#0369A1` on `#E0F2FE`)
+  - **剧集 (TV)**: `.wall-type-tag.is-tv` (`#EA580C` + `#ffffff`), `.media-type-tag.is-tv` (`#C2410C` on `#FFEDD5`)
+  - **动漫 (Anime)**: `.wall-type-tag.is-anime` (`#9333EA` + `#ffffff`), `.media-type-tag.is-anime` (`#7E22CE` on `#F3E8FF`)
 
 ### Shadows
-- **Heavy** (`rgba(0,0,0,0.5) 0px 8px 24px`): Dialogs, menus, elevated panels
-- **Medium** (`rgba(0,0,0,0.3) 0px 8px 8px`): Cards, dropdowns
-- **Inset Border** (`rgb(18,18,18) 0px 1px 0px, rgb(124,124,124) 0px 0px 0px 1px inset`): Input border-shadow combo
+- **Card Shadow** (`--shadow-card: 0 4px 20px rgba(99, 102, 241, 0.07)`): Resting frosted cards
+- **Heavy Shadow** (`--shadow-heavy: 0 10px 30px rgba(99, 102, 241, 0.12)`): Hover elevation, dropdown menus, dialogs
 
 ## 3. Typography Rules
 
-### Font Families
-- **Title**: `SpotifyMixUITitle`, fallbacks: `CircularSp-Arab, CircularSp-Hebr, CircularSp-Cyrl, CircularSp-Grek, CircularSp-Deva, Helvetica Neue, helvetica, arial, Hiragino Sans, Hiragino Kaku Gothic ProN, Meiryo, MS Gothic`
-- **UI / Body**: `SpotifyMixUI`, same fallback stack
+- **Font Stack**: `"Outfit", "Plus Jakarta Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`
+- **Network Safety**: Never add external Google Fonts `<link>` or `@import` URLs; rely on locally installed fonts and CJK system stacks so LAN/offline Docker deployments render instantly.
 
-### Hierarchy
+## 4. Layout & Component Rules
 
-| Role | Font | Size | Weight | Line Height | Letter Spacing | Notes |
-|------|------|------|--------|-------------|----------------|-------|
-| Section Title | SpotifyMixUITitle | 24px (1.50rem) | 700 | normal | normal | Bold title weight |
-| Feature Heading | SpotifyMixUI | 18px (1.13rem) | 600 | 1.30 (tight) | normal | Semibold section heads |
-| Body Bold | SpotifyMixUI | 16px (1.00rem) | 700 | normal | normal | Emphasized text |
-| Body | SpotifyMixUI | 16px (1.00rem) | 400 | normal | normal | Standard body |
-| Button Uppercase | SpotifyMixUI | 14px (0.88rem) | 600–700 | 1.00 (tight) | 1.4px–2px | `text-transform: uppercase` |
-| Button | SpotifyMixUI | 14px (0.88rem) | 700 | normal | 0.14px | Standard button |
-| Nav Link Bold | SpotifyMixUI | 14px (0.88rem) | 700 | normal | normal | Navigation |
-| Nav Link | SpotifyMixUI | 14px (0.88rem) | 400 | normal | normal | Inactive nav |
-| Caption Bold | SpotifyMixUI | 14px (0.88rem) | 700 | 1.50–1.54 | normal | Bold metadata |
-| Caption | SpotifyMixUI | 14px (0.88rem) | 400 | normal | normal | Metadata |
-| Small Bold | SpotifyMixUI | 12px (0.75rem) | 700 | 1.50 | normal | Tags, counts |
-| Small | SpotifyMixUI | 12px (0.75rem) | 400 | normal | normal | Fine print |
-| Badge | SpotifyMixUI | 10.5px (0.66rem) | 600 | 1.33 | normal | `text-transform: capitalize` |
-| Micro | SpotifyMixUI | 10px (0.63rem) | 400 | normal | normal | Smallest text |
-
-### Principles
-- **Bold/regular binary**: Most text is either 700 (bold) or 400 (regular), with 600 used sparingly. This creates a clear visual hierarchy through weight contrast rather than size variation.
-- **Uppercase buttons as system**: Button labels use uppercase + wide letter-spacing (1.4px–2px), creating a systematic "label" voice distinct from content text.
-- **Compact sizing**: The range is 10px–24px — narrower than most systems. Spotify's type is compact and functional, designed for scanning playlists, not reading articles.
-- **Global script support**: The extensive fallback stack (Arabic, Hebrew, Cyrillic, Greek, Devanagari, CJK) reflects Spotify's 180+ market reach.
-
-## 4. Component Stylings
-
-### Buttons
-
-**Dark Pill**
-- Background: `#1f1f1f`
-- Text: `#ffffff` or `#b3b3b3`
-- Padding: 8px 16px
-- Radius: 9999px (full pill)
-- Use: Navigation pills, secondary actions
-
-**Dark Large Pill**
-- Background: `#181818`
-- Text: `#ffffff`
-- Padding: 0px 43px
-- Radius: 500px
-- Use: Primary app navigation buttons
-
-**Light Pill**
-- Background: `#eeeeee`
-- Text: `#181818`
-- Radius: 500px
-- Use: Light-mode CTAs (cookie consent, marketing)
-
-**Outlined Pill**
-- Background: transparent
-- Text: `#ffffff`
-- Border: `1px solid #7c7c7c`
-- Padding: 4px 16px 4px 36px (asymmetric for icon)
-- Radius: 9999px
-- Use: Follow buttons, secondary actions
-
-**Circular Play**
-- Background: `#1f1f1f`
-- Text: `#ffffff`
-- Padding: 12px
-- Radius: 50% (circle)
-- Use: Play/pause controls
-
-### Cards & Containers
-- Background: `#181818` or `#1f1f1f`
-- Radius: 6px–8px
-- No visible borders on most cards
-- Hover: slight background lightening
-- Shadow: `rgba(0,0,0,0.3) 0px 8px 8px` on elevated
-
-### Inputs
-- Search input: `#1f1f1f` background, `#ffffff` text
-- Radius: 500px (pill)
-- Padding: 12px 96px 12px 48px (icon-aware)
-- Focus: border becomes `#000000`, outline `1px solid`
-
-### Navigation
-- Dark sidebar with SpotifyMixUI 14px weight 700 for active, 400 for inactive
-- `#b3b3b3` muted color for inactive items, `#ffffff` for active
-- Circular icon buttons (50% radius)
-- Spotify logo top-left in green
-
-## 5. Layout Principles
-
-### Spacing System
-- Base unit: 8px
-- Scale: 1px, 2px, 3px, 4px, 5px, 6px, 8px, 10px, 12px, 14px, 15px, 16px, 20px
-
-### Grid & Container
-- Sidebar (fixed) + main content area
-- Grid-based album/playlist cards
-- Full-width now-playing bar at bottom
-- Responsive content area fills remaining space
-
-### Whitespace Philosophy
-- **Dark compression**: Spotify packs content densely — playlist grids, track lists, and navigation are all tightly spaced. The dark background provides visual rest between elements without needing large gaps.
-- **Content density over breathing room**: This is an app, not a marketing site. Every pixel serves the listening experience.
-
-### Border Radius Scale
-- Minimal (2px): Badges, explicit tags
-- Subtle (4px): Inputs, small elements
-- Standard (6px): Album art containers, cards
-- Comfortable (8px): Sections, dialogs
-- Medium (10px–20px): Panels, overlay elements
-- Large (100px): Large pill buttons
-- Pill (500px): Primary buttons, search input
-- Full Pill (9999px): Navigation pills, search
-- Circle (50%): Play buttons, avatars, icons
-
-## 6. Depth & Elevation
-
-| Level | Treatment | Use |
-|-------|-----------|-----|
-| Base (Level 0) | `#121212` background | Deepest layer, page background |
-| Surface (Level 1) | `#181818` or `#1f1f1f` | Cards, sidebar, containers |
-| Elevated (Level 2) | `rgba(0,0,0,0.3) 0px 8px 8px` | Dropdown menus, hover cards |
-| Dialog (Level 3) | `rgba(0,0,0,0.5) 0px 8px 24px` | Modals, overlays, menus |
-| Inset (Border) | `rgb(18,18,18) 0px 1px 0px, rgb(124,124,124) 0px 0px 0px 1px inset` | Input borders |
-
-**Shadow Philosophy**: Spotify uses notably heavy shadows for a dark-themed app. The 0.5 opacity shadow at 24px blur creates a dramatic "floating in darkness" effect for dialogs and menus, while the 0.3 opacity at 8px blur provides a more subtle card lift. The unique inset border-shadow combination on inputs creates a recessed, tactile quality.
-
-## 7. Do's and Don'ts
-
-### Do
-- Use near-black backgrounds (`#121212`–`#1f1f1f`) — depth through shade variation
-- Apply Spotify Green (`#1ed760`) only for play controls, active states, and primary CTAs
-- Use pill shape (500px–9999px) for all buttons — circular (50%) for play controls
-- Apply uppercase + wide letter-spacing (1.4px–2px) on button labels
-- Keep typography compact (10px–24px range) — this is an app, not a magazine
-- Use heavy shadows (`0.3–0.5 opacity`) for elevated elements on dark backgrounds
-- Let album art provide color — the UI itself is achromatic
-
-### Don't
-- Don't use Spotify Green decoratively or on backgrounds — it's functional only
-- Don't use light backgrounds for primary surfaces — the dark immersion is core
-- Don't skip the pill/circle geometry on buttons — square buttons break the identity
-- Don't use thin/subtle shadows — on dark backgrounds, shadows need to be heavy to be visible
-- Don't add additional brand colors — green + achromatic grays is the complete palette
-- Don't use relaxed line-heights — Spotify's typography is compact and dense
-- Don't expose raw gray borders — use shadow-based or inset borders instead
-
-## 8. Responsive Behavior
-
-### Breakpoints
-| Name | Width | Key Changes |
-|------|-------|-------------|
-| Mobile Small | <425px | Compact mobile layout |
-| Mobile | 425–576px | Standard mobile |
-| Tablet | 576–768px | 2-column grid |
-| Tablet Large | 768–896px | Expanded layout |
-| Desktop Small | 896–1024px | Sidebar visible |
-| Desktop | 1024–1280px | Full desktop layout |
-| Large Desktop | >1280px | Expanded grid |
-
-### Collapsing Strategy
-- Sidebar: full → collapsed → hidden
-- Album grid: 5 columns → 3 → 2 → 1
-- Now-playing bar: maintained at all sizes
-- Search: pill input maintained, width adjusts
-- Navigation: sidebar → bottom bar on mobile
-
-## 9. Agent Prompt Guide
-
-### Quick Color Reference
-- Background: Near Black (`#121212`)
-- Surface: Dark Card (`#181818`)
-- Text: White (`#ffffff`)
-- Secondary text: Silver (`#b3b3b3`)
-- Accent: Spotify Green (`#1ed760`)
-- Border: `#4d4d4d`
-- Error: Negative Red (`#f3727f`)
-
-### Example Component Prompts
-- "Create a dark card: #181818 background, 8px radius. Title at 16px SpotifyMixUI weight 700, white text. Subtitle at 14px weight 400, #b3b3b3. Shadow rgba(0,0,0,0.3) 0px 8px 8px on hover."
-- "Design a pill button: #1f1f1f background, white text, 9999px radius, 8px 16px padding. 14px SpotifyMixUI weight 700, uppercase, letter-spacing 1.4px."
-- "Build a circular play button: Spotify Green (#1ed760) background, #000000 icon, 50% radius, 12px padding."
-- "Create search input: #1f1f1f background, white text, 500px radius, 12px 48px padding. Inset border: rgb(124,124,124) 0px 0px 0px 1px inset."
-- "Design navigation sidebar: #121212 background. Active items: 14px weight 700, white. Inactive: 14px weight 400, #b3b3b3."
-
-### Iteration Guide
-1. Start with #121212 — everything lives in near-black darkness
-2. Spotify Green for functional highlights only (play, active, CTA)
-3. Pill everything — 500px for large, 9999px for small, 50% for circular
-4. Uppercase + wide tracking on buttons — the systematic label voice
-5. Heavy shadows (0.3–0.5 opacity) for elevation — light shadows are invisible on dark
-6. Album art provides all the color — the UI stays achromatic
+- **Library Toolbar & Poster Wall**:
+  - `.library-toolbar` aligns `.library-type-tabs` (left) and `.library-status-filters` (right), wrapping cleanly on narrow viewports.
+  - `.wall-poster` keeps `position: relative; overflow: hidden;` with `.wall-type-tag` pinned top-left (`8px, 8px`) and `.wall-states` pinned top-right (`8px, 8px`).
+  - `.trending-poster` places `.wall-type-tag` top-left (`8px, 8px`) and `.trending-rank` top-right (`8px, 8px`) so they never collide.
+- **Show Detail Hero**: `.hub-hero::before` uses a bright lavender-white translucent scrim fading into the transparent `.hub-body`, keeping dark-indigo typography legible over backdrop art without dark vignettes.
+- **Responsive Mobile (`<= 860px`)**: Bottom tab bar uses frosted white glass (`rgba(255, 255, 255, 0.88)`, `blur(20px)`) with `--accent-strong` on `--accent-soft` for the active tab.

@@ -888,7 +888,7 @@ async function DailySweepSection() {
           gap: 16,
           marginTop: 16,
           paddingTop: 14,
-          borderTop: "1px solid #2a2a2a",
+          borderTop: "1px solid var(--divider)",
           flexWrap: "wrap",
         }}
       >

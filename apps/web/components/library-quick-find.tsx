@@ -25,6 +25,10 @@ export function filterLibraryEntries<T extends { title: string }>(entries: T[], 
   return entries.filter((entry) => entry.title.toLowerCase().includes(needle));
 }
 
+function mediaTypeLabel(type: "movie" | "tv" | "anime"): string {
+  return type === "movie" ? "电影" : type === "tv" ? "剧集" : "动漫";
+}
+
 export function LibraryQuickFind({
   wallEntries,
   inProgressTitles,
@@ -52,17 +56,26 @@ export function LibraryQuickFind({
     inputRef.current?.focus();
   };
 
-  // category 模式：先按现有 filter（complete/tracking/partial）过滤，再按 query 过滤。
-  const scopedWall =
-    mode === "category"
-      ? wallEntries.filter((entry) => {
-          if (mediaType && entry.type !== mediaType) return false;
-          if (filter === "complete") return entry.state === "complete";
-          if (filter === "tracking") return entry.state === "tracking";
-          if (filter === "partial") return entry.state === "partial";
-          return true;
-        })
-      : wallEntries;
+  const activeFilter = filter ?? "all";
+  const allCount = wallEntries.length + inProgressTitles.length;
+  const movieCount =
+    wallEntries.filter((entry) => entry.type === "movie").length +
+    inProgressTitles.filter((title) => title.type === "movie").length;
+  const tvCount =
+    wallEntries.filter((entry) => entry.type === "tv").length +
+    inProgressTitles.filter((title) => title.type === "tv").length;
+  const animeCount =
+    wallEntries.filter((entry) => entry.type === "anime").length +
+    inProgressTitles.filter((title) => title.type === "anime").length;
+
+  // 按状态 filter（complete/tracking/partial）与 category 模式下按类型过滤，再按 query 过滤。
+  const scopedWall = wallEntries.filter((entry) => {
+    if (mode === "category" && mediaType && entry.type !== mediaType) return false;
+    if (activeFilter === "complete") return entry.state === "complete";
+    if (activeFilter === "tracking") return entry.state === "tracking";
+    if (activeFilter === "partial") return entry.state === "partial";
+    return true;
+  });
   const scopedInProgress =
     mode === "category" && mediaType
       ? inProgressTitles.filter((title) => title.type === mediaType)
@@ -92,6 +105,14 @@ export function LibraryQuickFind({
     }
   };
 
+  const baseLibraryHref = `${workspaceBasePath(storageId)}?tab=library`;
+  const statusHref = (key: "all" | "complete" | "tracking" | "partial") =>
+    mode === "category" && mediaType
+      ? `${baseLibraryHref}&type=${mediaType}&filter=${key}`
+      : key === "all"
+        ? baseLibraryHref
+        : `${baseLibraryHref}&filter=${key}`;
+
   const typeLabel = mediaType === "movie" ? "电影" : mediaType === "tv" ? "电视剧" : "动漫";
   const trackingCount = wallEntries
     .filter((entry) => entry.type === mediaType)
@@ -105,7 +126,7 @@ export function LibraryQuickFind({
             <h1>我的媒体库</h1>
           ) : (
             <h1>
-              <Link href={`${workspaceBasePath(storageId)}?tab=library`} style={{ marginRight: 12, opacity: 0.6 }}>
+              <Link href={baseLibraryHref} style={{ marginRight: 12, opacity: 0.6 }}>
                 ‹
               </Link>
               {typeLabel}
@@ -135,38 +156,58 @@ export function LibraryQuickFind({
           ) : null}
         </div>
       </div>
+      <div className="library-toolbar">
+        <nav className="library-type-tabs" aria-label="媒体类型标签">
+          <Link
+            className={`library-type-tab ${mode === "home" ? "is-active" : ""}`}
+            href={baseLibraryHref}
+          >
+            全部<span className="library-type-count">{allCount}</span>
+          </Link>
+          <Link
+            className={`library-type-tab ${mode === "category" && mediaType === "movie" ? "is-active" : ""}`}
+            href={`${baseLibraryHref}&type=movie&filter=all`}
+          >
+            电影<span className="library-type-count">{movieCount}</span>
+          </Link>
+          <Link
+            className={`library-type-tab ${mode === "category" && mediaType === "tv" ? "is-active" : ""}`}
+            href={`${baseLibraryHref}&type=tv&filter=all`}
+          >
+            剧集<span className="library-type-count">{tvCount}</span>
+          </Link>
+          {animeCount > 0 || mediaType === "anime" ? (
+            <Link
+              className={`library-type-tab ${mode === "category" && mediaType === "anime" ? "is-active" : ""}`}
+              href={`${baseLibraryHref}&type=anime&filter=all`}
+            >
+              动漫<span className="library-type-count">{animeCount}</span>
+            </Link>
+          ) : null}
+        </nav>
+        <div className="library-status-filters">
+          {(
+            [
+              { key: "all", label: "全部" },
+              { key: "complete", label: "已完结" },
+              { key: "tracking", label: "追更中" },
+              { key: "partial", label: "有缺集" },
+            ] as const
+          ).map((opt) => (
+            <Link
+              key={opt.key}
+              className={`filter-pill ${activeFilter === opt.key ? "is-active" : ""}`}
+              href={statusHref(opt.key)}
+            >
+              {opt.label}
+            </Link>
+          ))}
+        </div>
+      </div>
       {query.trim() !== "" ? (
         <p className="panel-note" aria-live="polite" aria-atomic="true">
           匹配 {totalCount} 部
         </p>
-      ) : null}
-      {mode === "category" ? (
-        <div style={{ marginBottom: 16, display: "flex", gap: 8 }}>
-          <Link
-            className={`filter-pill ${filter === "all" ? "is-active" : ""}`}
-            href={`${workspaceBasePath(storageId)}?tab=library&type=${mediaType}&filter=all`}
-          >
-            全部
-          </Link>
-          <Link
-            className={`filter-pill ${filter === "complete" ? "is-active" : ""}`}
-            href={`${workspaceBasePath(storageId)}?tab=library&type=${mediaType}&filter=complete`}
-          >
-            已完结
-          </Link>
-          <Link
-            className={`filter-pill ${filter === "tracking" ? "is-active" : ""}`}
-            href={`${workspaceBasePath(storageId)}?tab=library&type=${mediaType}&filter=tracking`}
-          >
-            追更中
-          </Link>
-          <Link
-            className={`filter-pill ${filter === "partial" ? "is-active" : ""}`}
-            href={`${workspaceBasePath(storageId)}?tab=library&type=${mediaType}&filter=partial`}
-          >
-            有缺集
-          </Link>
-        </div>
       ) : null}
       {totalCount === 0 && query.trim() !== "" ? (
         <div className="quiet-state compact">
@@ -285,6 +326,7 @@ function InProgressCard({ title }: { title: InProgressTitle }) {
           <LoaderCircle size={20} className="spin" aria-hidden />
           <span>获取中</span>
         </span>
+        <span className={`wall-type-tag is-${title.type}`}>{mediaTypeLabel(title.type)}</span>
       </span>
       <span className="wall-copy">
         <strong>{title.title}</strong>
@@ -320,6 +362,7 @@ function PosterCard({ entry, activeStorageId }: { entry: LibraryWallEntry; activ
         ) : (
           <span className="poster-fallback">{entry.title.slice(0, 4)}</span>
         )}
+        <span className={`wall-type-tag is-${entry.type}`}>{mediaTypeLabel(entry.type)}</span>
         <span className="wall-states">
           {badges.map((badge) => {
             const BadgeIcon = badge.icon;

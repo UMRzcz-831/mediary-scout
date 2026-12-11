@@ -253,15 +253,20 @@ function TvHub({
           {/* 缺集 and 在更 are orthogonal: a partial title whose latest season is
               still releasing shows 追更中 alongside 部分入库 (斗破苍穹) — side by
               side in a row, not stacked. */}
-          {badge ? (
-            <div className="hub-badges">
-              <span className={`hub-badge tone-${badge.tone}`}>{badge.label}</span>
-              {view.airing && view.aggregate === "partial" ? (
-                <span className="hub-badge tone-indigo">追更中</span>
-              ) : null}
-              <SwapBadge tmdbId={view.tmdbId} mediaType="tv" storageId={storageId} />
-            </div>
-          ) : null}
+          <div className="hub-badges">
+            <span className={`media-type-tag is-${view.mediaType === "anime" ? "anime" : "tv"}`}>
+              {view.mediaType === "anime" ? "动漫" : "剧集"}
+            </span>
+            {badge ? (
+              <>
+                <span className={`hub-badge tone-${badge.tone}`}>{badge.label}</span>
+                {view.airing && view.aggregate === "partial" ? (
+                  <span className="hub-badge tone-indigo">追更中</span>
+                ) : null}
+                <SwapBadge tmdbId={view.tmdbId} mediaType="tv" storageId={storageId} />
+              </>
+            ) : null}
+          </div>
           <h1>
             {view.title} <span className="hub-year">({view.year})</span>
           </h1>
@@ -422,6 +427,7 @@ function MovieHub({
             </div>
             <div className="hub-title-block">
               <div className="hub-badges">
+                <span className="media-type-tag is-movie">电影</span>
                 <span className={`hub-badge tone-${meta.tone}`}>{movieBadgeLabel}</span>
                 {view.allMissingOnDrive ? (
                   <span className="hub-badge tone-amber" title="网盘内文件已被删除；巡检不会自动重下">

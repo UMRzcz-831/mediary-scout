@@ -389,3 +389,91 @@ describe("LibraryQuickFind — category 模式与 filter 叠加", () => {
     expect(markup).toContain("/w/d1?tab=library&amp;type=tv&amp;filter=tracking");
   });
 });
+
+describe("LibraryQuickFind — 类型标签栏与海报角标、home 状态筛选", () => {
+  beforeEach(() => {
+    h.query = "";
+    h.push.mockClear();
+    h.focus.mockClear();
+  });
+
+  it("library-type-tabs 在 home 与 category 模式下正确渲染计数、链接与 active 状态", () => {
+    const homeProps: Props = {
+      wallEntries: [
+        entry({ tmdbId: 101, title: "猛攻", type: "movie", state: "complete" }),
+        entry({ tmdbId: 102, title: "黄泉的使者", type: "tv", state: "tracking" }),
+        entry({ tmdbId: 103, title: "凡人修仙传", type: "anime", state: "partial" }),
+      ],
+      inProgressTitles: [ip({ tmdbId: 201, title: "追风", type: "movie" })],
+      storageId: "d1",
+      mode: "home",
+    };
+    const homeMarkup = html(homeProps);
+    expect(homeMarkup).toContain('class="library-type-tabs" aria-label="媒体类型标签"');
+    expect(homeMarkup).toContain(
+      'class="library-type-tab is-active" href="/w/d1?tab=library">全部<span class="library-type-count">4</span>',
+    );
+    expect(homeMarkup).toContain(
+      'class="library-type-tab " href="/w/d1?tab=library&amp;type=movie&amp;filter=all">电影<span class="library-type-count">2</span>',
+    );
+    expect(homeMarkup).toContain(
+      'class="library-type-tab " href="/w/d1?tab=library&amp;type=tv&amp;filter=all">剧集<span class="library-type-count">1</span>',
+    );
+    expect(homeMarkup).toContain(
+      'class="library-type-tab " href="/w/d1?tab=library&amp;type=anime&amp;filter=all">动漫<span class="library-type-count">1</span>',
+    );
+
+    const catMarkup = html({
+      ...homeProps,
+      mode: "category",
+      mediaType: "anime",
+      filter: "all",
+    });
+    expect(catMarkup).toContain(
+      'class="library-type-tab " href="/w/d1?tab=library">全部<span class="library-type-count">4</span>',
+    );
+    expect(catMarkup).toContain(
+      'class="library-type-tab is-active" href="/w/d1?tab=library&amp;type=anime&amp;filter=all">动漫<span class="library-type-count">1</span>',
+    );
+  });
+
+  it("PosterCard 与 InProgressCard 均渲染对应类型的 .wall-type-tag", () => {
+    const markup = html({
+      wallEntries: [
+        entry({ tmdbId: 101, title: "猛攻", type: "movie" }),
+        entry({ tmdbId: 102, title: "黄泉的使者", type: "tv", state: "tracking" }),
+        entry({ tmdbId: 103, title: "凡人修仙传", type: "anime", state: "tracking" }),
+      ],
+      inProgressTitles: [
+        ip({ tmdbId: 201, title: "获取中电影", type: "movie" }),
+        ip({ tmdbId: 202, title: "获取中剧集", type: "tv" }),
+        ip({ tmdbId: 203, title: "获取中动漫", type: "anime" }),
+      ],
+      storageId: undefined,
+      mode: "home",
+    });
+    expect(markup.match(/class="wall-type-tag is-movie">电影<\/span>/g)).toHaveLength(3);
+    expect(markup.match(/class="wall-type-tag is-tv">剧集<\/span>/g)).toHaveLength(3);
+    expect(markup.match(/class="wall-type-tag is-anime">动漫<\/span>/g)).toHaveLength(3);
+  });
+
+  it("home 模式下状态筛选可过滤各分类墙卡，且不影响获取中占位卡", () => {
+    const markup = html({
+      wallEntries: [
+        entry({ tmdbId: 101, title: "已完结电影", type: "movie", state: "complete" }),
+        entry({ tmdbId: 102, title: "追更剧集", type: "tv", state: "tracking" }),
+        entry({ tmdbId: 103, title: "缺集动漫", type: "anime", state: "partial" }),
+      ],
+      inProgressTitles: [ip({ tmdbId: 201, title: "追风", type: "tv" })],
+      storageId: undefined,
+      mode: "home",
+      filter: "tracking",
+    });
+    expect(markup).toContain('class="filter-pill is-active" href="/?tab=library&amp;filter=tracking">追更中');
+    expect(markup).toContain("追更剧集");
+    expect(markup).not.toContain("已完结电影");
+    expect(markup).not.toContain("缺集动漫");
+    // 获取中不受状态筛选影响
+    expect(markup).toContain("追风");
+  });
+});

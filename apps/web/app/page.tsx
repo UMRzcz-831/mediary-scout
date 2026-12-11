@@ -375,8 +375,9 @@ function CandidateCard({
             <h3>
               <Link href={showHref(candidate.tmdbId, "search", storageId, candidate.mediaType)}>{candidate.title}</Link>
             </h3>
-            <p>
-              {candidate.year} · {isTv ? "剧集" : "电影"}
+            <p style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <span className={`media-type-tag is-${isTv ? "tv" : "movie"}`}>{isTv ? "剧集" : "电影"}</span>
+              <span>{candidate.year}</span>
             </p>
           </div>
           <div className="candidate-actions">

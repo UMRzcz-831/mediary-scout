@@ -48,6 +48,8 @@ export async function TrendingRow({
       <div className="trending-grid">
         {cards.map((card, index) => {
           const posterSrc = tmdbImageUrl(card.posterPath, "w342");
+          const kindTag = activeKind === "anime" ? "anime" : card.mediaType === "movie" ? "movie" : "tv";
+          const typeLabel = kindTag === "anime" ? "动漫" : kindTag === "movie" ? "电影" : "剧集";
           return (
           <Link
             key={`${card.mediaType}_${card.tmdbId}`}
@@ -61,11 +63,12 @@ export async function TrendingRow({
               ) : (
                 <Film size={24} aria-hidden />
               )}
+              <span className={`wall-type-tag is-${kindTag}`}>{typeLabel}</span>
               <span className="trending-rank">#{index + 1}</span>
             </div>
             <span className="trending-title">{card.title}</span>
             <span className="trending-meta">
-              {card.year ?? "—"} · {activeKind === "anime" ? "动漫" : card.mediaType === "movie" ? "电影" : "剧集"}
+              {card.year ?? "—"} · {typeLabel}
             </span>
           </Link>
           );

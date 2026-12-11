@@ -201,7 +201,7 @@ export default function LoginPage() {
             />
           </div>
           {error ? (
-            <p className="panel-note" style={{ color: "var(--danger, #e5484d)", marginBottom: 12 }}>
+            <p className="panel-note" style={{ color: "var(--negative)", marginBottom: 12 }}>
               {error}
             </p>
           ) : null}
@@ -229,7 +229,7 @@ export default function LoginPage() {
                 alignItems: "center",
                 gap: 4,
                 fontSize: 12,
-                color: "var(--text-muted, #9a9a9a)",
+                color: "var(--text-muted)",
                 cursor: "help",
               }}
             >
@@ -243,8 +243,8 @@ export default function LoginPage() {
                   marginTop: 8,
                   textAlign: "left",
                   lineHeight: 1.7,
-                  background: "rgba(255,255,255,0.04)",
-                  border: "1px solid var(--border, #2a2a2a)",
+                  background: "var(--bg-raised)",
+                  border: "1px solid var(--border)",
                   borderRadius: 8,
                   padding: "10px 12px",
                 }}
@@ -272,7 +272,7 @@ export default function LoginPage() {
               style={{
                 background: "none",
                 border: "none",
-                color: "var(--accent, #1db954)",
+                color: "var(--accent)",
                 cursor: "pointer",
                 padding: 0,
                 font: "inherit",
