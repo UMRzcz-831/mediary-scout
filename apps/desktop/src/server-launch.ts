@@ -12,6 +12,25 @@ export function pickFreePort(): Promise<number> {
   });
 }
 
+/**
+ * Resolve the local desktop server port: honors an optional explicit
+ * `MEDIA_TRACK_DESKTOP_PORT` (1024..65535) for users tunneling desktop traffic,
+ * falling back to an ephemeral loopback port (`pickFreePort()`).
+ */
+export async function resolveDesktopPort(
+  env: Record<string, string | undefined> = process.env,
+  pickPort: () => Promise<number> = pickFreePort,
+): Promise<number> {
+  const raw = env.MEDIA_TRACK_DESKTOP_PORT?.trim();
+  if (raw && /^\d+$/.test(raw)) {
+    const port = Number(raw);
+    if (Number.isInteger(port) && port >= 1024 && port <= 65535) {
+      return port;
+    }
+  }
+  return pickPort();
+}
+
 export function buildServerEnv(input: { port: number; sqlitePath: string; baseEnv: NodeJS.ProcessEnv }): NodeJS.ProcessEnv {
   return {
     // Real-product adapter DEFAULTS (mirror the container's docker-compose env) so a

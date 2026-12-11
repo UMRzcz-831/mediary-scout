@@ -16,7 +16,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  pickFreePort,
+  resolveDesktopPort,
   buildServerEnv,
   waitForHealthy,
   httpProbe,
@@ -106,7 +106,7 @@ async function bootstrap(): Promise<void> {
 }
 
 async function startServer(): Promise<string> {
-  const port = await pickFreePort();
+  const port = await resolveDesktopPort(process.env);
   const sqlitePath = path.join(app.getPath("userData"), "mediary.db");
   const agentToken = loadOrCreateAgentToken({
     tokenFilePath: path.join(app.getPath("userData"), "agent-token"),

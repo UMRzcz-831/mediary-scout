@@ -99,6 +99,9 @@ export * from "./staging-janitor.js";
 export * from "./staging-recovery.js";
 export {
   assertSafeExternalHttpUrl,
+  assertSafeWebhookUrl,
   createGuardedDnsLookup,
+  guardedWebhookPost,
+  isBlockedWebhookIp,
   isPrivateOrReservedIp,
 } from "./safe-external-url.js";

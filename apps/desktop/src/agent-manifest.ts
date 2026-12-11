@@ -46,8 +46,10 @@ export function loadOrCreateAgentToken(input: {
  * newline (POSIX-friendly for `cat`).
  */
 export function buildAgentManifest(input: { port: number; token: string; version: string }): string {
+  const baseUrl = `http://127.0.0.1:${input.port}`;
   const manifest = {
-    baseUrl: `http://127.0.0.1:${input.port}`,
+    baseUrl,
+    mcpUrl: `${baseUrl}/api/mcp`,
     token: input.token,
     version: input.version,
   };

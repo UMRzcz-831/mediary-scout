@@ -77,6 +77,7 @@ describe("buildAgentManifest", () => {
     expect(content.endsWith("\n")).toBe(true);
     expect(JSON.parse(content)).toEqual({
       baseUrl: "http://127.0.0.1:4123",
+      mcpUrl: "http://127.0.0.1:4123/api/mcp",
       token: "ab".repeat(32),
       version: "1.2.3",
     });

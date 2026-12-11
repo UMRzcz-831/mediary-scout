@@ -24,7 +24,7 @@ export interface AcquireResult {
  */
 export async function acquireMedia(input: AcquireInput, accountId: string): Promise<AcquireResult> {
   if (input.tmdbId) {
-    return queueByTmdbId(input.tmdbId, input.type ?? "tv", input.season, input.storageId);
+    return queueByTmdbId(input.tmdbId, input.type ?? "tv", input.season, input.storageId, accountId);
   }
 
   const provider = await getTmdbSearchProvider(accountId);
@@ -80,7 +80,7 @@ export async function acquireMedia(input: AcquireInput, accountId: string): Prom
     };
   }
 
-  return queueByTmdbId(top.candidate.tmdbId, top.candidate.mediaType, input.season, input.storageId, {
+  return queueByTmdbId(top.candidate.tmdbId, top.candidate.mediaType, input.season, input.storageId, accountId, {
     title: top.candidate.title,
     year: top.candidate.year,
   });
@@ -91,6 +91,7 @@ async function queueByTmdbId(
   type: "tv" | "movie",
   season: number | null | undefined,
   storageId: string | null | undefined,
+  accountId: string,
   matchedTitle?: { title: string; year: number | null },
 ): Promise<AcquireResult> {
   // candidateId formats from workflow-runtime.ts parsers:
@@ -99,7 +100,7 @@ async function queueByTmdbId(
   const candidateId =
     type === "movie" ? `tmdb_movie_${tmdbId}` : `tmdb_tv_${tmdbId}_s${season ?? 1}`;
 
-  const result = await queueCandidateTracking(candidateId, storageId ?? undefined);
+  const result = await queueCandidateTracking(candidateId, storageId ?? undefined, accountId);
 
   const matched = {
     tmdbId,

@@ -1,6 +1,8 @@
+import { createHmac, randomUUID } from "node:crypto";
 import type { NotificationEvent, NotificationReport } from "./domain.js";
 import { fetchWithTimeout } from "./fetch-with-timeout.js";
 import { formatReportPushText, landedSize } from "./notification-report.js";
+import { assertSafeWebhookUrl, guardedWebhookPost } from "./safe-external-url.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
 
 /** Human label for a drive in a push tag: the user-set nickname, else the brand
@@ -140,9 +142,31 @@ export function buildNotifyMessage(
   };
 }
 
+export type WebhookEventType = "run.completed" | "run.failed" | "replace.replied" | "patrol.digest" | "test";
+
+export const WEBHOOK_EVENT_TYPES: readonly WebhookEventType[] = [
+  "run.completed",
+  "run.failed",
+  "replace.replied",
+  "patrol.digest",
+  "test",
+];
+
+export interface WebhookEnvelopeData {
+  notificationId: string;
+  runId: string;
+  kind: string;
+  status?: NotificationReport["status"];
+  tmdbId?: number;
+  mediaType?: NotificationReport["mediaType"];
+  driveLabels?: string[];
+  newlyObtained?: string[];
+  realMissing?: string[];
+}
+
 export interface NotifyChannel {
   id: string;
-  send(message: NotifyMessage): Promise<void>;
+  send(message: NotifyMessage, context?: { notification?: NotificationEvent }): Promise<void>;
 }
 
 export type NotifyFetch = (
@@ -246,20 +270,156 @@ export function createWeComChannel(options: {
   };
 }
 
-/** Power-user escape hatch: POST the whole message to any URL. */
+export function resolveWebhookEventType(notification: NotificationEvent): WebhookEventType {
+  if (notification.kind === "test") return "test";
+  if (notification.kind === "daily_digest") return "patrol.digest";
+  if (notification.report?.status === "replaced" || notification.kind === "replace_request") {
+    return "replace.replied";
+  }
+  if (notification.report?.status === "failed" || notification.report?.status === "retrying") {
+    return "run.failed";
+  }
+  return "run.completed";
+}
+
+/** Validate and parse a webhook auth header ("Bearer <token>" or "Header-Name: <value>"). */
+export function parseWebhookAuthHeader(raw: string): { name: string; value: string } | null {
+  if (/[\r\n\0]/.test(raw)) {
+    throw new Error("webhook authHeader contains invalid control characters");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^Bearer\s+\S+/i.test(trimmed)) {
+    return { name: "Authorization", value: trimmed };
+  }
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx > 0) {
+    const name = trimmed.slice(0, colonIdx).trim();
+    const value = trimmed.slice(colonIdx + 1).trim();
+    if (!/^[A-Za-z0-9-]+$/.test(name) || !value) {
+      throw new Error("webhook authHeader must be 'Bearer <token>' or 'Header-Name: <value>'");
+    }
+    return { name, value };
+  }
+  if (/^[A-Za-z0-9_-]+\s+\S+/.test(trimmed)) {
+    return { name: "Authorization", value: trimmed };
+  }
+  throw new Error("webhook authHeader must be 'Bearer <token>' or 'Header-Name: <value>'");
+}
+
+export function signStandardWebhookPayload(
+  secret: string,
+  webhookId: string,
+  timestampSeconds: string,
+  rawBody: string,
+): string {
+  if (/[\r\n\0]/.test(secret)) {
+    throw new Error("webhook secret contains invalid control characters");
+  }
+  const trimmed = secret.trim();
+  const keyBytes = trimmed.startsWith("whsec_")
+    ? Buffer.from(trimmed.slice("whsec_".length), "base64")
+    : Buffer.from(trimmed, "utf8");
+  const mac = createHmac("sha256", keyBytes)
+    .update(`${webhookId}.${timestampSeconds}.${rawBody}`)
+    .digest("base64");
+  return `v1,${mac}`;
+}
+
+function parseWebhookEventsList(raw: string | undefined): WebhookEventType[] | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  let items: string[] = [];
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        items = parsed.filter((v): v is string => typeof v === "string");
+      }
+    } catch {
+      items = [];
+    }
+  } else {
+    items = trimmed.split(",").map((s) => s.trim()).filter(Boolean);
+  }
+  const valid = items.filter((e): e is WebhookEventType =>
+    (WEBHOOK_EVENT_TYPES as readonly string[]).includes(e),
+  );
+  return valid.length > 0 ? valid : undefined;
+}
+
+/** Power-user escape hatch: POST the structured message to any safe URL (allows LAN, blocks loopback/metadata/redirects). */
 export function createWebhookChannel(options: {
   url: string;
+  authHeader?: string;
+  secret?: string;
+  events?: WebhookEventType[];
   fetchImpl?: NotifyFetch;
 }): NotifyChannel {
-  const fetchImpl = options.fetchImpl ?? defaultFetch;
   return {
     id: "webhook",
-    async send(message) {
-      const result = await fetchImpl(options.url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(message),
-      });
+    async send(message, context) {
+      const safeUrl = assertSafeWebhookUrl(options.url, "webhook");
+      const notification = context?.notification;
+      const event = notification ? resolveWebhookEventType(notification) : "test";
+      if (options.events && options.events.length > 0 && !options.events.includes(event)) {
+        return;
+      }
+
+      const data: WebhookEnvelopeData | undefined = notification
+        ? {
+            notificationId: notification.id,
+            runId: notification.workflowRunId,
+            kind: notification.kind,
+            ...(notification.report
+              ? {
+                  status: notification.report.status,
+                  ...(notification.report.tmdbId !== undefined ? { tmdbId: notification.report.tmdbId } : {}),
+                  ...(notification.report.mediaType !== undefined ? { mediaType: notification.report.mediaType } : {}),
+                  ...(notification.report.driveLabels !== undefined ? { driveLabels: notification.report.driveLabels } : {}),
+                  newlyObtained: notification.report.newlyObtained,
+                  realMissing: notification.report.realMissing,
+                }
+              : {}),
+          }
+        : undefined;
+
+      const payload = {
+        ...message,
+        schemaVersion: 2 as const,
+        event,
+        occurredAt: notification?.createdAt || new Date().toISOString(),
+        ...(data ? { data } : {}),
+      };
+      const body = JSON.stringify(payload);
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (options.authHeader?.trim()) {
+        const parsedAuth = parseWebhookAuthHeader(options.authHeader);
+        if (parsedAuth) {
+          headers[parsedAuth.name] = parsedAuth.value;
+        }
+      }
+      if (options.secret?.trim()) {
+        const webhookId = `msg_${randomUUID()}`;
+        const timestamp = String(Math.floor(Date.now() / 1000));
+        headers["webhook-id"] = webhookId;
+        headers["webhook-timestamp"] = timestamp;
+        headers["webhook-signature"] = signStandardWebhookPayload(options.secret, webhookId, timestamp, body);
+      }
+
+      const result = options.fetchImpl
+        ? await options.fetchImpl(safeUrl, {
+            method: "POST",
+            headers,
+            body,
+          })
+        : await guardedWebhookPost({
+            url: safeUrl,
+            headers,
+            body,
+            timeoutMs: DEFAULT_HTTP_TIMEOUT_MS,
+            errorPrefix: "webhook",
+          });
       assertDelivered("webhook", result);
     },
   };
@@ -291,7 +451,20 @@ export function createNotifyChannelsFromEnv(
     channels.push(createWeComChannel({ webhookUrl: env["MEDIA_TRACK_PUSH_WECOM_WEBHOOK"], ...shared }));
   }
   if (env["MEDIA_TRACK_PUSH_WEBHOOK_URL"]) {
-    channels.push(createWebhookChannel({ url: env["MEDIA_TRACK_PUSH_WEBHOOK_URL"], ...shared }));
+    const events = parseWebhookEventsList(env["MEDIA_TRACK_PUSH_WEBHOOK_EVENTS"]);
+    channels.push(
+      createWebhookChannel({
+        url: env["MEDIA_TRACK_PUSH_WEBHOOK_URL"],
+        ...(env["MEDIA_TRACK_PUSH_WEBHOOK_AUTH_HEADER"]
+          ? { authHeader: env["MEDIA_TRACK_PUSH_WEBHOOK_AUTH_HEADER"] }
+          : {}),
+        ...(env["MEDIA_TRACK_PUSH_WEBHOOK_SECRET"]
+          ? { secret: env["MEDIA_TRACK_PUSH_WEBHOOK_SECRET"] }
+          : {}),
+        ...(events ? { events } : {}),
+        ...shared,
+      }),
+    );
   }
   return channels;
 }
@@ -319,7 +492,7 @@ export async function dispatchNotifications(input: {
     let delivered = false;
     for (const channel of input.channels) {
       try {
-        await channel.send(message);
+        await channel.send(message, { notification });
         delivered = true;
       } catch (error) {
         failures.push({
@@ -379,7 +552,33 @@ export async function sendPushNotifications(input: {
     channels.push(createWeComChannel({ webhookUrl: config.wecom, ...shared }));
   }
   if (config.webhook) {
-    channels.push(createWebhookChannel({ url: config.webhook, ...shared }));
+    const authHeader = (
+      input.overrideConfig?.["webhookAuthHeader"] ||
+      (await input.repository.getSetting("push_webhook_auth_header")) ||
+      process.env["MEDIA_TRACK_PUSH_WEBHOOK_AUTH_HEADER"] ||
+      ""
+    ).trim();
+    const secret = (
+      input.overrideConfig?.["webhookSecret"] ||
+      (await input.repository.getSetting("push_webhook_secret")) ||
+      process.env["MEDIA_TRACK_PUSH_WEBHOOK_SECRET"] ||
+      ""
+    ).trim();
+    const eventsRaw =
+      input.overrideConfig?.["webhookEvents"] ||
+      (await input.repository.getSetting("push_webhook_events")) ||
+      process.env["MEDIA_TRACK_PUSH_WEBHOOK_EVENTS"] ||
+      "";
+    const events = parseWebhookEventsList(eventsRaw);
+    channels.push(
+      createWebhookChannel({
+        url: config.webhook,
+        ...(authHeader ? { authHeader } : {}),
+        ...(secret ? { secret } : {}),
+        ...(events ? { events } : {}),
+        ...shared,
+      }),
+    );
   }
 
   if (channels.length === 0) {

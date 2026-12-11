@@ -92,6 +92,79 @@ function detectIpVersion(rawIp: string): 0 | 4 | 6 {
   return 0;
 }
 
+function isBlockedWebhookIpv4Octets([a, b]: [number, number, number, number]): boolean {
+  if (a === 0) return true; // 0.0.0.0/8 ("this" network)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+  return false;
+}
+
+/** True when `rawIp` is a loopback, link-local/metadata, unspecified, or multicast IP.
+ *  Intentionally allows RFC1918 / ULA / CGNAT LAN addresses for self-hosted NAS callbacks. */
+export function isBlockedWebhookIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  const v4 = parseIpv4Octets(ip);
+  if (v4) {
+    return isBlockedWebhookIpv4Octets(v4);
+  }
+  const v6 = parseIpv6Hextets(ip);
+  if (v6) {
+    const isAllZero = v6.every((h) => h === 0);
+    const isLoopback = v6.slice(0, 7).every((h) => h === 0) && v6[7] === 1;
+    if (isAllZero || isLoopback) return true;
+    const isV4Mapped =
+      v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0xffff;
+    if (isV4Mapped) {
+      return isBlockedWebhookIpv4Octets([
+        (v6[6]! >> 8) & 0xff,
+        v6[6]! & 0xff,
+        (v6[7]! >> 8) & 0xff,
+        v6[7]! & 0xff,
+      ]);
+    }
+    const first = v6[0]!;
+    if ((first & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
+    if ((first & 0xff00) === 0xff00) return true; // multicast ff00::/8
+    return false;
+  }
+  return false;
+}
+
+/** Validate an outbound webhook URL (allows LAN RFC1918, unconditionally blocks loopback/metadata/credentials/CRLF). */
+export function assertSafeWebhookUrl(rawUrl: string, errorPrefix = "webhook"): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\r\n]/.test(trimmed)) {
+    throw new Error(`${errorPrefix}: invalid webhook URL`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`${errorPrefix}: invalid webhook URL`);
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(`${errorPrefix}: disallowed webhook URL scheme ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${errorPrefix}: webhook URL must not contain embedded credentials`);
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "metadata.google.internal" ||
+    host === "metadata.goog"
+  ) {
+    throw new Error(`${errorPrefix}: disallowed loopback or metadata host ${host}`);
+  }
+  if (detectIpVersion(host) !== 0 && isBlockedWebhookIp(host)) {
+    throw new Error(`${errorPrefix}: disallowed loopback or metadata IP ${host}`);
+  }
+  return parsed.toString();
+}
+
 /** True when `rawIp` is a loopback, link-local, RFC1918, ULA, CGNAT, documentation, or reserved IP literal. */
 export function isPrivateOrReservedIp(rawIp: string): boolean {
   const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
@@ -181,8 +254,11 @@ function loadNodeBuiltin<T>(id: string, errorPrefix: string): T {
 }
 
 /** Build a Node `dns.lookup`-compatible callback that validates every resolved IP address
- *  against `isPrivateOrReservedIp` before allowing any TCP connection. */
-export function createGuardedDnsLookup(errorPrefix: string): typeof DnsModule.lookup {
+ *  against `isBlockedIp` (defaults to `isPrivateOrReservedIp`) before allowing any TCP connection. */
+export function createGuardedDnsLookup(
+  errorPrefix: string,
+  isBlockedIp: (rawIp: string) => boolean = isPrivateOrReservedIp,
+): typeof DnsModule.lookup {
   const dns = loadNodeBuiltin<typeof DnsModule>("node:dns", errorPrefix);
   return ((
     hostname: string,
@@ -206,10 +282,10 @@ export function createGuardedDnsLookup(errorPrefix: string): typeof DnsModule.lo
         return;
       }
       for (const entry of list) {
-        if (isPrivateOrReservedIp(entry.address)) {
+        if (isBlockedIp(entry.address)) {
           cb(
             new Error(
-              `${errorPrefix}: disallowed private/internal resolved address ${entry.address} for ${hostname}`,
+              `${errorPrefix}: disallowed resolved address ${entry.address} for ${hostname}`,
             ),
             "",
           );
@@ -224,6 +300,77 @@ export function createGuardedDnsLookup(errorPrefix: string): typeof DnsModule.lo
       }
     });
   }) as typeof DnsModule.lookup;
+}
+
+/**
+ * Perform an outbound webhook POST with connection-time DNS/IP SSRF protection and
+ * zero redirects (`redirect: "error"` semantics).
+ */
+export async function guardedWebhookPost(input: {
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+  timeoutMs: number;
+  errorPrefix?: string;
+}): Promise<{ ok: boolean; status: number }> {
+  const errorPrefix = input.errorPrefix ?? "webhook";
+  const safeUrl = assertSafeWebhookUrl(input.url, errorPrefix);
+  const parsed = new URL(safeUrl);
+  const guardedLookup = createGuardedDnsLookup(errorPrefix, isBlockedWebhookIp);
+  const transport =
+    parsed.protocol === "https:"
+      ? loadNodeBuiltin<typeof HttpsModule>("node:https", errorPrefix)
+      : loadNodeBuiltin<typeof HttpModule>("node:http", errorPrefix);
+
+  return new Promise<{ ok: boolean; status: number }>((resolve, reject) => {
+    let settled = false;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (deadlineTimer !== null) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
+      fn();
+    };
+
+    const req = transport.request(
+      parsed,
+      {
+        method: "POST",
+        headers: {
+          ...input.headers,
+          "Content-Length": String(Buffer.byteLength(input.body, "utf8")),
+        },
+        agent: false,
+        lookup: guardedLookup,
+        timeout: input.timeoutMs,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        res.resume();
+        if (status >= 300 && status < 400) {
+          finish(() => reject(new Error(`${errorPrefix}: redirects are disallowed (HTTP ${status})`)));
+          return;
+        }
+        finish(() => resolve({ ok: status >= 200 && status < 300, status }));
+      },
+    );
+
+    deadlineTimer = setTimeout(() => {
+      req.destroy(new Error(`${errorPrefix}: request timed out`));
+    }, input.timeoutMs);
+
+    req.on("timeout", () => {
+      req.destroy(new Error(`${errorPrefix}: request timed out`));
+    });
+    req.on("error", (err) => {
+      finish(() => reject(err));
+    });
+    req.write(input.body);
+    req.end();
+  });
 }
 
 /**
